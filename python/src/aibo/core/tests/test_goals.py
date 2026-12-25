@@ -40,7 +40,6 @@ async def test_goal_defaults_and_last_message(db: AsyncSession, tmp_path: Path) 
                 json={
                     "kind": "bot",
                     "location_id": str(location.id),
-                    "goal": False,
                     "user_message": "  Fix the UI.\nKeep 猫.",
                     "m_context": "Relevant context",
                 },
@@ -63,18 +62,30 @@ async def test_goal_defaults_and_last_message(db: AsyncSession, tmp_path: Path) 
         updated = await client.put(path + "/goal", json={"enabled": True})
         assert bouncer.goals[-1] == "Also check scrolling"
         assert len(updated.json()["messages"]) == count + 2  # Only user + turn marker.
-        await client.post(
-            path + "/submit",
-            json={"text": "Just answer", "m_context": "", "goal": False},
+        selected = await client.put(
+            path + "/goal",
+            json={"enabled": True, "message_id": created["messages"][-1]["id"]},
         )
+        assert selected.status_code == 200
+        assert bouncer.goals[-1] == "  Fix the UI.\nKeep 猫."
+        reply = await client.post(
+            path + "/messages", json={"kind": "assistant", "content": "Not a goal"}
+        )
+        invalid = await client.put(
+            path + "/goal",
+            json={"enabled": True, "message_id": reply.json()["id"]},
+        )
+        assert invalid.status_code == 404
+        stopped = await client.put(path + "/goal", json={"enabled": False})
+        assert stopped.json()["goal_enabled"] is False
         assert bouncer.goals[-1] is None
         resumed = await client.post(
             path + "/submit", json={"text": "New task", "m_context": ""}
         )
-        assert resumed.json()["chat"]["goal_enabled"] is True
-        assert bouncer.goals[-1] == "New task"
+        assert resumed.json()["chat"]["goal_enabled"] is False
+        assert bouncer.goals[-1] is None
         empty = (await client.post("/api/chats", json={"kind": "manager"})).json()
-        assert empty["goal_enabled"] is True
+        assert empty["goal_enabled"] is False
         assert (
             await client.put(f"/api/chats/{empty['id']}/goal", json={"enabled": True})
         ).status_code == 422
@@ -101,13 +112,20 @@ async def test_manager_goal_is_coordination(db: AsyncSession) -> None:
             f"/api/chats/{chat.id}/submit", json={"text": request}
         )
         assert result.status_code == 200
+        assert bouncer.goals == []
+        await client.put(f"/api/chats/{chat.id}/goal", json={"enabled": True})
         goal = bouncer.goals[-1]
         assert goal and "complete this coordination goal" in goal
         assert "Do not wait for implementation" in goal
         assert goal.endswith("User request:\n" + request)
         assert bouncer.turns[-1]["text"] == request
-        await client.put(f"/api/chats/{chat.id}/goal", json={"enabled": True})
-        assert bouncer.goals[-1] == goal
+        chat.goal = {"objective": goal, "status": "complete"}
+        await db.commit()
+        ordinary = await client.post(
+            f"/api/chats/{chat.id}/submit", json={"text": "Another question"}
+        )
+        assert ordinary.json()["chat"]["goal_enabled"] is False
+        assert bouncer.goals == [goal]
 
 
 async def test_goal_usage_and_elapsed(
@@ -123,13 +141,32 @@ async def test_goal_usage_and_elapsed(
         await events._apply(db, chat, "turn/started", {"turn": {"id": "t1"}})
         # Duplicate lifecycle and cumulative usage events must never double-count.
         await events._apply(db, chat, "turn/started", {"turn": {"id": "t1"}})
+        await events._apply(
+            db,
+            chat,
+            "thread/tokenUsage/updated",
+            {"tokenUsage": {"total": {"totalTokens": 1000}}},
+        )
+        assert chat.tokens_used == 1000
+        assert chat.token_usage is None
+        total = {
+            "totalTokens": 234567,
+            "inputTokens": 230000,
+            "cachedInputTokens": 200000,
+            "outputTokens": 4567,
+        }
         for _ in range(2):
             await events._apply(
                 db,
                 chat,
                 "thread/tokenUsage/updated",
-                {"tokenUsage": {"total": {"totalTokens": 234567}}},
+                {"tokenUsage": {"total": total}},
             )
+        assert Chat.from_model(chat).token_usage == {
+            "cached_input": 200000,
+            "input": 30000,
+            "output": 4567,
+        }
         goal = {"objective": "Fix the UI", "status": "blocked"}
         await events._apply(db, chat, "thread/goal/updated", {"goal": goal})
         assert Chat.from_model(chat).goal == goal

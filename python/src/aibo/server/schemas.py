@@ -73,53 +73,64 @@ class Message(BaseModel):
         return result
 
 
-class ChatSummary(BaseModel):
+class ChatRow(BaseModel):
     id: UUID
     kind: ChatKind
     label: str
-    bot_number: int | None
-    manager_number: int | None
     title: str
     status: ChatStatus
     active: bool
-    codex_thread_id: str | None
-    active_turn_id: str | None
-    goal_enabled: bool
-    goal: dict[str, object] | None
-    tokens_used: int
-    elapsed_seconds: float
-    running_since: dt.datetime | None
     location: Location | None
     project: Project | None
-    activity_at: dt.datetime
-    last_active_at: dt.datetime | None
-    created_at: dt.datetime
 
     @classmethod
-    def from_model(cls, chat: ChatModel) -> "ChatSummary":
+    def from_model(cls, chat: ChatModel) -> "ChatRow":
         status = ChatStatus(chat.status)
         return cls(
             id=chat.id,
             kind=ChatKind(chat.kind),
             label=chat_label(chat),
-            bot_number=chat.bot_number,
-            manager_number=chat.manager_number,
             title=chat.title,
             status=status,
             active=status.active,
-            codex_thread_id=chat.codex_thread_id,
-            active_turn_id=chat.active_turn_id,
-            goal_enabled=chat.goal_enabled,
-            goal=chat.goal,
-            tokens_used=chat.tokens_used,
-            elapsed_seconds=chat.elapsed_seconds,
-            running_since=chat.running_since,
             location=(
                 Location.model_validate(chat.location)
                 if chat.location and chat.kind != ChatKind.MANAGER
                 else None
             ),
             project=Project.model_validate(chat.project) if chat.project else None,
+        )
+
+
+class ChatSummary(ChatRow):
+    bot_number: int | None
+    manager_number: int | None
+    codex_thread_id: str | None
+    active_turn_id: str | None
+    goal_enabled: bool
+    goal: dict[str, object] | None
+    tokens_used: int
+    token_usage: dict[str, int] | None
+    elapsed_seconds: float
+    running_since: dt.datetime | None
+    activity_at: dt.datetime
+    last_active_at: dt.datetime | None
+    created_at: dt.datetime
+
+    @classmethod
+    def from_model(cls, chat: ChatModel) -> "ChatSummary":
+        return cls(
+            **dict(ChatRow.from_model(chat)),
+            bot_number=chat.bot_number,
+            manager_number=chat.manager_number,
+            codex_thread_id=chat.codex_thread_id,
+            active_turn_id=chat.active_turn_id,
+            goal_enabled=chat.goal_enabled,
+            goal=chat.goal,
+            tokens_used=chat.tokens_used,
+            token_usage=chat.token_usage,
+            elapsed_seconds=chat.elapsed_seconds,
+            running_since=chat.running_since,
             activity_at=chat.activity_at,
             last_active_at=last_active_at(chat),
             created_at=chat.created_at,
@@ -173,6 +184,7 @@ class AccountUsage(BaseModel):
 
 
 class Sidebar(BaseModel):
+    pinned: list[ChatRow]
     active: list[ChatSummary]
     unread: list[Notification]
     read: list[Notification]
@@ -201,7 +213,6 @@ class UpdateProject(BaseModel):
 
 class CreateChat(BaseModel):
     kind: ChatKind
-    goal: bool = True
     title: str = Field(default="New chat", max_length=300)
     user_message: str | None = None
     attachments: list[str] = Field(default_factory=list)
@@ -249,11 +260,13 @@ class UpdateChatLocation(BaseModel):
 class UpdateChat(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=300)
     project_id: UUID | None = None
+    pinned: bool | None = None
     archived: bool | None = None
 
 
 class SetGoal(BaseModel):
     enabled: bool = True
+    message_id: UUID | None = None
 
 
 class CreateNotification(BaseModel):
@@ -261,9 +274,14 @@ class CreateNotification(BaseModel):
     body: str = Field(min_length=1)
 
 
+class ModelCombo(BaseModel):
+    model: str = Field(min_length=1, max_length=200)
+    effort: str = Field(min_length=1, max_length=200)
+
+
 class SubmitMessage(BaseModel):
+    combo: ModelCombo | None = None
     text: str = ""
-    goal: bool | None = None
     attachments: list[str] = Field(default_factory=list)
     message_id: UUID | None = None
     source_message_id: UUID | None = Field(

@@ -3,7 +3,7 @@ from uuid import UUID
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import raiseload, selectinload
 
 from aibo.bouncer.client import BouncerClient, BouncerError
 from aibo.common.time import now_utc
@@ -112,7 +112,18 @@ async def list_notifications(db: AsyncSession = Depends(get_db)) -> schemas.Side
             NotificationModel.read_at.is_not(None),
         )
     )
+    pinned = await db.scalars(
+        sa.select(ChatModel)
+        .options(raiseload(ChatModel.messages))
+        .where(
+            ChatModel.kind != workspace.ChatKind.SHADOW,
+            ChatModel.pinned_at.is_not(None),
+            ChatModel.archived_at.is_(None),
+        )
+        .order_by(ChatModel.pinned_at, ChatModel.id)
+    )
     return schemas.Sidebar(
+        pinned=[schemas.ChatRow.from_model(chat) for chat in pinned],
         active=[schemas.ChatSummary.from_model(chat) for chat in active],
         unread=[schemas.Notification.from_model(item) for item in unread],
         read=[schemas.Notification.from_model(item) for item in read],

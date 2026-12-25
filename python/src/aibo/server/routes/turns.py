@@ -66,32 +66,34 @@ async def set_chat_goal(
     chat = await workspace.get_chat(db, chat_id)
     if not chat:
         raise not_found("chat")
-    last_user = next(
-        (
-            item
-            for item in reversed(chat.messages)
-            if item.kind == workspace.MessageKind.USER
-        ),
-        None,
-    )
-    objective = workspace.goal_objective(chat, last_user) if last_user else ""
-    if body.enabled and not objective.strip():
-        raise HTTPException(
-            status_code=422, detail="Send a text message before setting a goal"
+    objective = None
+    if body.enabled:
+        message = next(
+            (
+                item
+                for item in reversed(chat.messages)
+                if item.kind == workspace.MessageKind.USER
+                and (not body.message_id or item.id == body.message_id)
+                and not item.data.get("streaming")
+            ),
+            None,
         )
+        if body.message_id and not message:
+            raise not_found("user message")
+        objective = workspace.goal_objective(chat, message) if message else ""
+        if not objective.strip():
+            raise HTTPException(status_code=422, detail="Select a message with text")
     try:
         await resume_chat(bouncer, chat)
         if chat.codex_thread_id:
-            chat.goal = await set_native_goal(
-                bouncer, chat.codex_thread_id, objective if body.enabled else None
-            )
+            chat.goal = await set_native_goal(bouncer, chat.codex_thread_id, objective)
         else:
             chat.goal = (
                 {"objective": objective, "status": "pending"} if body.enabled else None
             )
     except BouncerError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
-    chat.goal_enabled = body.enabled
+    chat.goal_enabled = bool(chat.goal and chat.goal["status"] in ("active", "pending"))
     await db.commit()
     response = schemas.Chat.from_model(chat)
     publish(request, {"kind": "chat_updated", "chat": response.model_dump(mode="json")})
@@ -179,17 +181,16 @@ async def submit_message(
     validate_paths(attachments)
 
     context = await workspace.refresh_context(db, chat)
-    models = await get_models(db)
-    model = (
-        models.manager_model
-        if chat.kind == workspace.ChatKind.MANAGER
-        else models.bot_model
-    )
-    effort = (
-        models.manager_model_reasoning_effort
-        if chat.kind == workspace.ChatKind.MANAGER
-        else models.bot_model_reasoning_effort
-    )
+    model: str | None
+    effort: str | None
+    if body.combo:
+        model, effort = body.combo.model, body.combo.effort
+    else:
+        models = await get_models(db)
+        if chat.kind == workspace.ChatKind.MANAGER:
+            model, effort = models.manager_model, models.manager_model_reasoning_effort
+        else:
+            model, effort = models.bot_model, models.bot_model_reasoning_effort
     if not message:
         message = await workspace.append_message(
             db,
@@ -206,10 +207,6 @@ async def submit_message(
                 ),
             },
         )
-    if body.goal is not None:
-        chat.goal_enabled = body.goal
-    elif body.m_context is not None:
-        chat.goal_enabled = True
     await workspace.set_status(db, chat, workspace.ChatStatus.QUEUED)
     await db.commit()
 
@@ -226,29 +223,13 @@ async def submit_message(
         thread_id = chat.codex_thread_id
         if not thread_id:
             raise KeyError("thread.id")
-        objective = workspace.goal_objective(chat, message)
-        if chat.goal_enabled and objective.strip():
-            # Steering an active goal keeps its objective and accumulated usage.
-            if (
-                not chat.goal
-                or chat.goal.get("status")
-                in ("complete", "paused", "blocked", "unavailable", "pending")
-                or body.goal is True
-                or body.m_context is not None
-            ):
-                if (
-                    chat.goal
-                    and chat.goal.get("status")
-                    in ("paused", "blocked", "unavailable", "pending")
-                    and body.goal is not True
-                    and body.m_context is None
-                ):
-                    objective = str(chat.goal["objective"])
-                chat.goal = await set_native_goal(bouncer, thread_id, objective)
-                await db.commit()
-        elif not chat.goal_enabled and chat.goal:
-            await set_native_goal(bouncer, thread_id, None)
-            chat.goal = None
+        # Only a goal manually set before the thread existed needs activation.
+        if chat.goal and chat.goal["status"] == "pending":
+            chat.goal = await set_native_goal(
+                bouncer, thread_id, chat.goal["objective"]
+            )
+        chat.goal_enabled = bool(chat.goal and chat.goal["status"] == "active")
+        if db.is_modified(chat):
             await db.commit()
         response = await bouncer.start_turn(
             thread_id=thread_id,

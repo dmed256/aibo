@@ -36,9 +36,12 @@ def latest_completion(chat: ChatModel) -> ChatMessageModel | None:
 
 class EventHub:
     def __init__(self) -> None:
+        self.approvals: list[dict[str, Any]] = []
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 
     def publish(self, event: dict[str, Any]) -> None:
+        if event.get("kind") == "approvals":
+            self.approvals = event["approvals"]
         for queue in tuple(self._subscribers):
             queue.put_nowait(event)
 
@@ -46,6 +49,8 @@ class EventHub:
     async def subscribe(self) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._subscribers.add(queue)
+        if self.approvals:
+            queue.put_nowait({"kind": "approvals", "approvals": self.approvals})
         try:
             yield queue
         finally:
@@ -374,6 +379,27 @@ class BouncerEvents:
             return None
         params = event.get("params") or {}
         thread_id = params.get("threadId")
+        if method == "aibo/approvals":
+            approvals = params["approvals"]
+            if approvals:
+                async with get_session() as db:
+                    chats = await db.scalars(
+                        sa.select(ChatModel).where(
+                            ChatModel.codex_thread_id.in_(
+                                [item["thread_id"] for item in approvals]
+                            )
+                        )
+                    )
+                    labels = {
+                        chat.codex_thread_id: workspace.chat_label(chat)
+                        for chat in chats
+                    }
+                for item in approvals:
+                    if item["thread_id"] in labels:
+                        item["label"] = labels[item["thread_id"]]
+                    else:
+                        item["label"] = item["thread_id"]
+            return {"kind": "approvals", "approvals": approvals}
         if not method or not thread_id:
             return {"kind": "codex", "method": method, "params": params}
 
@@ -430,7 +456,7 @@ class BouncerEvents:
     ) -> NotificationModel | None:
         if method == "thread/goal/updated":
             chat.goal = params["goal"]
-            chat.goal_enabled = True
+            chat.goal_enabled = params["goal"]["status"] == "active"
             # A goal can finish after its last turn, including during reconnect.
             # Promote only that goal's latest turn, never its intermediate history.
             if (
@@ -452,7 +478,17 @@ class BouncerEvents:
             chat.goal_enabled = False
             return None
         if method == "thread/tokenUsage/updated":
-            chat.tokens_used = params["tokenUsage"]["total"]["totalTokens"]
+            total = params["tokenUsage"]["total"]
+            chat.tokens_used = total["totalTokens"]
+            if not {"cachedInputTokens", "inputTokens", "outputTokens"} <= total.keys():
+                chat.token_usage = None
+                return None
+            cached = total["cachedInputTokens"]
+            chat.token_usage = {
+                "cached_input": cached,
+                "input": max(0, total["inputTokens"] - cached),
+                "output": total["outputTokens"],
+            }
             return None
         if method == "turn/started":
             if await self._has_message(

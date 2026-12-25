@@ -3,6 +3,7 @@
 (require 'aibo-ui-base)
 (defvar aibo:chat-mode-map)
 (defvar aibo:notification-map)
+(declare-function aibo:review-approvals "aibo-ui-events")
 (declare-function aibo:open-link "aibo-ui-messages")
 (declare-function aibo:render-chat "aibo-ui-chat")
 (declare-function aibo:--metadata-badge "aibo-ui-chat")
@@ -46,28 +47,40 @@
 
 (defun aibo:attach-clipboard-image ()
   (interactive)
-  (unless (eq system-type 'darwin)
-    (user-error "Clipboard image import currently requires macOS"))
-  (let* ((directory "/tmp/aibo-tmp/emacs/assets")
-         (path (expand-file-name
-                (format "clipboard-%s.png" (format-time-string "%s%N"))
-                directory))
-         (script (format
-                  (concat "set imageData to the clipboard as «class PNGf»\n"
-                          "set imageFile to open for access POSIX file %S with write permission\n"
-                          "set eof imageFile to 0\n"
-                          "write imageData to imageFile\n"
-                          "close access imageFile")
-                  path)))
+  (let ((directory "/tmp/aibo-tmp/emacs/assets"))
     (make-directory directory t)
-    (if (and (= 0 (call-process "osascript" nil nil nil "-e" script))
-             (file-exists-p path)
-             (> (file-attribute-size (file-attributes path)) 0))
-        (progn
-          (push path aibo:input-attachments)
-          (aibo:render-input))
-      (when (file-exists-p path) (delete-file path))
-      (aibo:--echo "Clipboard does not contain a supported image" t))))
+    (let ((path (make-temp-file (expand-file-name "clipboard-" directory) nil ".png")))
+      (unwind-protect
+          (if (and (eq 0 (aibo:--save-clipboard-image path))
+                   (> (file-attribute-size (file-attributes path)) 0))
+              (progn
+                (push path aibo:input-attachments)
+                (aibo:render-input))
+            (aibo:--echo "Clipboard does not contain a supported image" t))
+        (unless (member path aibo:input-attachments)
+          (delete-file path))))))
+
+(defun aibo:--save-clipboard-image (path)
+  (let ((output `((:file ,path) nil)))
+    (cond
+     ((eq system-type 'darwin)
+      (call-process "osascript" nil nil nil "-e"
+                    (format (concat "set imageData to the clipboard as «class PNGf»\n"
+                                    "set imageFile to open for access POSIX file %S with write permission\n"
+                                    "write imageData to imageFile\n"
+                                    "close access imageFile")
+                            path)))
+     ((executable-find "powershell.exe")
+      (call-process "powershell.exe" nil output nil "-NoProfile" "-NonInteractive" "-STA" "-Command"
+                    (concat "$ErrorActionPreference = 'Stop'; "
+                            "$image = Get-Clipboard -Format Image; "
+                            "if ($null -eq $image) { exit 1 }; "
+                            "$image.Save([Console]::OpenStandardOutput(), [Drawing.Imaging.ImageFormat]::Png)")))
+     ((and (getenv "WAYLAND_DISPLAY") (executable-find "wl-paste"))
+      (call-process "wl-paste" nil output nil "--no-newline" "--type" "image/png"))
+     ((executable-find "xclip")
+      (call-process "xclip" nil output nil "-selection" "clipboard" "-out" "-target" "image/png"))
+     (t (user-error "Clipboard images require Windows PowerShell, wl-paste or xclip")))))
 
 ;; Personal minor modes (including Projectile) precede major-mode bindings.
 ;; Reserve Aibo's explicit bindings within Aibo buffers only.
@@ -99,13 +112,26 @@
 (add-hook 'aibo:chat-mode-hook #'aibo:--enable-clipboard-key)
 (add-hook 'aibo:input-mode-hook #'aibo:--enable-clipboard-key)
 
+(defvar xclip-method)
+
+(defun aibo:--clipboard-text (get-selection type)
+  "Remove the output terminator added by PowerShell's Get-Clipboard."
+  (let ((text (funcall get-selection type)))
+    (if (and (eq xclip-method 'powershell) (derived-mode-p 'aibo:input-mode)
+             (memq type '(clipboard CLIPBOARD)) (stringp text))
+        (string-remove-suffix "\n" text)
+      text)))
+
+(with-eval-after-load 'xclip
+  (advice-add 'xclip-get-selection :around #'aibo:--clipboard-text))
+
 (aibo:--define-keymap aibo:input-mode-map
                       (let ((map (make-sparse-keymap)))
                         (define-key map (kbd "RET") #'aibo:input-return)
                         (define-key map [remap next-line] #'aibo:input-next-line)
                         (define-key map [remap previous-line] #'aibo:input-previous-line)
                         (define-key map (kbd "M-RET") #'aibo:submit-input)
-                        (define-key map (kbd "C-g") #'aibo:clear-input)
+                        (define-key map (kbd "C-g") #'aibo:input-quit)
                         (define-key map (kbd "C-o") #'aibo:cycle-focus)
                         (define-key map (kbd "M-/") #'aibo:toggle-input-target)
                         (define-key map (kbd "C-c n") aibo:notification-map)
@@ -271,7 +297,21 @@
 
 (defun aibo:--input-status-row (width)
   "Keep the target on the left and account badges at the right of WIDTH cells."
-  (let* ((badges (aibo:--account-usage-badges aibo:sidebar))
+  (let* ((model-index (aibo:--model-index (aibo:--get aibo:input-target "id")))
+         (model (when-let ((combo (nth model-index aibo:model-combos)))
+                  (propertize
+                   (aibo:--metadata-badge "model" (car combo)
+                                          'aibo:account-label-face 'aibo:account-value-face)
+                   'keymap (aibo:--click-map #'aibo:model-select) 'mouse-face 'highlight)))
+         (badges (if aibo:approvals
+                     (propertize (format "C-c p a  Review %d pending (%s)"
+                                         (length aibo:approvals) (aibo:--get (car aibo:approvals) "label"))
+                                 'face 'aibo:orange-face
+                                 'keymap (aibo:--click-map #'aibo:review-approvals) 'mouse-face 'highlight)
+                   (let ((usage (aibo:--account-usage-badges aibo:sidebar)))
+                     (if (and model (< (+ (string-width model) (string-width usage) 8) width))
+                         (concat model " " usage)
+                       usage))))
          (available (- width (string-width badges) 1))
          (target (if aibo:input-target
                      (concat " " (aibo:--badge aibo:input-target)
@@ -306,7 +346,7 @@
     (let* ((width (if (window-live-p aibo:input-window)
                       (window-body-width aibo:input-window) (frame-width)))
            (rows (list
-                  (concat "          " (aibo:--target-rows (aibo:--recent-chats "bot" 9)))
+                  (aibo:--target-rows (aibo:--recent-chats "bot" 9))
                   (concat (propertize " M-0 new  "
                                       'face (list 'aibo:manager-shortcut-face
                                                   (if aibo:input-target 'aibo:orange-bar-face
@@ -403,11 +443,96 @@
         (buffer-local-value 'aibo:buffer-chat (window-buffer aibo:input-return-window)))
     aibo:current-chat))
 
+(defun aibo:model-select ()
+  "Choose a model for this chat only, for the current Emacs session."
+  (interactive)
+  (unless aibo:model-combos
+    (user-error "Configure aibo:model-combos first"))
+  (when aibo:submitting
+    (user-error "Wait for the current submission"))
+  (let* ((chat (if (derived-mode-p 'aibo:input-mode) aibo:input-target (aibo:--command-chat)))
+         (chat-id (aibo:--get chat "id"))
+         (current (aibo:--model-index chat-id))
+         (choices (cl-loop for (model effort) in aibo:model-combos
+                           for index from 0 collect (format "%d: %s %s" index model effort)))
+         (choice (minibuffer-with-setup-hook #'minibuffer-completion-help
+                   (completing-read "Model: " choices nil nil nil nil (nth current choices))))
+         (index (cl-position-if (lambda (item)
+                                  (or (equal item choice)
+                                      (equal (car (split-string item ":")) choice)))
+                                choices)))
+    (unless index
+      (user-error "Choose a listed model number"))
+    (if (zerop index)
+        (remhash chat-id aibo:chat-models)
+      (puthash chat-id index aibo:chat-models))
+    (aibo:render-input)
+    (message "Chat model: %s" (nth index choices))))
+
 (defun aibo:toggle-input-target ()
   "Toggle between the active conversation and a new manager draft."
   (interactive)
   (setq aibo:input-target (unless aibo:input-target (aibo:--input-source-chat)))
   (aibo:render-input))
+
+(defvar aibo:dictation-process nil)
+
+(defun aibo:dictation ()
+  "Record until C-g, then send the clip to ChatGPT for transcription only."
+  (interactive)
+  (when aibo:dictation-process
+    (user-error "Dictation already in progress"))
+  (unless (executable-find "powershell.exe")
+    (user-error "Dictation requires Windows PowerShell for microphone capture"))
+  (unless (derived-mode-p 'aibo:input-mode)
+    (aibo:focus-input))
+  (aibo:--keep-point-in-input)
+  (let ((position (point-marker))
+        (default-directory (expand-file-name "~/")))
+    (setq aibo:dictation-process
+          (make-process
+           :name "aibo-dictation" :connection-type 'pipe :coding '(utf-8-dos . utf-8-unix)
+           :buffer (generate-new-buffer " *Aibo dictation*")
+           :command (list aibo:python-command "-I" "-m" "aibo.cli.dictation")
+           :filter #'aibo:--dictation-output
+           :sentinel (lambda (process _event)
+                       (when (memq (process-status process) '(exit signal))
+                         (aibo:--finish-dictation process position))))))
+  (message "Starting microphone…"))
+
+(defun aibo:--dictation-output (process output)
+  (with-current-buffer (process-buffer process)
+    (insert output)
+    (when (and (not (process-get process 'ready))
+               (save-excursion (goto-char (point-min)) (looking-at "READY\n")))
+      (process-put process 'ready t)
+      (delete-region (point-min) (match-end 0))
+      (unless (process-get process 'stopping)
+        (message "Recording · C-g to transcribe with ChatGPT")))))
+
+(defun aibo:--finish-dictation (process position)
+  (setq aibo:dictation-process nil)
+  (let* ((buffer (process-buffer process))
+         (text (with-current-buffer buffer (string-trim (buffer-string)))))
+    (kill-buffer buffer)
+    (cond ((not (zerop (process-exit-status process)))
+           (message "Dictation failed: %s" text))
+          ((string-empty-p text) (message "No speech recognized"))
+          ((marker-buffer position)
+           (with-current-buffer (marker-buffer position)
+             (goto-char (max position aibo:input-start))
+             (insert text)
+             (message "Dictation inserted"))))))
+
+(defun aibo:input-quit ()
+  "Stop active dictation, otherwise clear the draft."
+  (interactive)
+  (if aibo:dictation-process
+      (unless (process-get aibo:dictation-process 'stopping)
+        (process-put aibo:dictation-process 'stopping t)
+        (process-send-string aibo:dictation-process "stop\n")
+        (message "Transcribing…"))
+    (call-interactively #'aibo:clear-input)))
 
 (defun aibo:clear-input (&optional keep-open)
   (interactive)
@@ -455,19 +580,55 @@
      (aibo:--echo (format "Could not send to %s · reconnect and retry · draft preserved"
                           (aibo:--chat-label chat)) t))))
 
+(defun aibo:--command-chat ()
+  "Return the conversation targeted by a chat or composer command."
+  (or (if (derived-mode-p 'aibo:input-mode)
+          aibo:input-target
+        (or aibo:buffer-chat aibo:current-chat))
+      (user-error "Open a conversation first")))
+
+(defun aibo:rename-chat ()
+  "Edit the current conversation title in the minibuffer."
+  (interactive)
+  (let* ((chat (aibo:--command-chat))
+         (current (aibo:--chat-title chat))
+         (title (string-trim (read-string "Rename chat: " current))))
+    (when (string-empty-p title)
+      (user-error "Chat title cannot be empty"))
+    (unless (equal title current)
+      (aibo:api-update-chat (aibo:--get chat "id") `((title . ,title)) nil))))
+
 (defun aibo:set-goal (&optional disable)
-  "Set the conversation goal to its last sent user message.
-With a prefix argument DISABLE, turn goal mode off.  The draft is preserved."
+  "Use the user message at or before point, or the last user message from input.
+With a prefix argument DISABLE, stop the goal instead."
   (interactive "P")
-  (let ((chat (if (derived-mode-p 'aibo:input-mode)
-                  aibo:input-target
-                (or aibo:buffer-chat aibo:current-chat))))
-    (unless chat (user-error "Open a conversation first"))
-    (aibo:api-set-goal
-     (aibo:--get chat "id") (not disable)
-     (lambda (updated)
-       (aibo:render-chat updated t)
-       (aibo:--echo (if disable "Goal mode disabled" "Goal set to last sent message"))))))
+  (if disable
+      (aibo:stop-goal)
+    (aibo:--update-goal t (when (derived-mode-p 'aibo:chat-mode)
+                            (aibo:--goal-message-at-point)))))
+
+(defun aibo:stop-goal ()
+  "Clear this conversation's goal without interrupting the turn."
+  (interactive)
+  (aibo:--update-goal nil))
+
+(defun aibo:--goal-message-at-point ()
+  (or (get-text-property (point) 'aibo-goal-message-id)
+      (when-let ((end (previous-single-property-change
+                       (min (point-max) (1+ (point))) 'aibo-goal-message-id)))
+        (get-text-property (1- end) 'aibo-goal-message-id))
+      (user-error "Move to a user message or use the input buffer")))
+
+(defun aibo:--update-goal (enabled &optional message-id)
+  (aibo:api-set-goal
+   (aibo:--get (aibo:--command-chat) "id") enabled
+   (lambda (updated)
+     (aibo:render-chat updated t)
+     (aibo:--echo (cond ((not enabled) "Goal stopped")
+                        ((not (aibo:--get updated "goal_enabled")) "Goals unavailable")
+                        (message-id "Goal set from selected message")
+                        (t "Goal set from last user message"))))
+   message-id))
 
 (defun aibo:new-manager-chat ()
   "Focus a new manager draft; create the chat when it is sent."
@@ -478,6 +639,9 @@ With a prefix argument DISABLE, turn goal mode off.  The draft is preserved."
   (aibo:api-create-chat
    "manager"
    (lambda (chat)
+     (when-let ((selected (gethash nil aibo:chat-models)))
+       (puthash (aibo:--get chat "id") selected aibo:chat-models)
+       (remhash nil aibo:chat-models))
      (push chat aibo:chats)
      (setq aibo:input-target chat)
      (aibo:render-chat chat)
@@ -489,6 +653,8 @@ With a prefix argument DISABLE, turn goal mode off.  The draft is preserved."
 
 (defun aibo:submit-input ()
   (interactive)
+  (when aibo:dictation-process
+    (user-error "Finish dictation before sending"))
   (if aibo:submitting
       (aibo:--echo (format "Sending to %s… · additional submit ignored"
                            (if (hash-table-p aibo:submitting)

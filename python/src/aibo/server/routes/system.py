@@ -5,7 +5,8 @@ from fastapi import APIRouter, Depends, HTTPException, WebSocket, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.websockets import WebSocketDisconnect
 
-from aibo.bouncer.client import BouncerClient
+from aibo.bouncer.approvals import ApprovalDecision
+from aibo.bouncer.client import BouncerClient, BouncerError
 from aibo.common.websocket import forward_events
 from aibo.db.client import get_db
 from aibo.server.dependencies import get_bouncer
@@ -41,6 +42,21 @@ async def events(websocket: WebSocket) -> None:
             )
     except WebSocketDisconnect:
         return
+
+
+@router.post("/approvals/{approval_id}")
+async def decide_approval(
+    approval_id: str,
+    body: ApprovalDecision,
+    bouncer: BouncerClient = Depends(get_bouncer),
+) -> dict[str, str]:
+    try:
+        await bouncer.decide_approval(approval_id, body.decision)
+    except BouncerError as error:
+        raise HTTPException(
+            status_code=409 if error.status_code == 409 else 502, detail=str(error)
+        ) from error
+    return {"status": "ok"}
 
 
 @router.get("/health")

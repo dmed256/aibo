@@ -114,6 +114,11 @@ async def test_settings_and_submit(db: AsyncSession, tmp_path: Path, kind: str) 
             assert bouncer.turns[-1]["model"] is None
             assert bouncer.turns[-1]["model_reasoning_effort"] is None
             assert bouncer.generate_title.await_count == 1
+            combo = {"model": "override-model", "effort": "high"}
+            response = await client.post(path, json={"text": "Next", "combo": combo})
+            assert response.status_code == 200
+            assert bouncer.turns[-1]["model"] == combo["model"]
+            assert bouncer.turns[-1]["model_reasoning_effort"] == combo["effort"]
     finally:
         await titles.close()
 

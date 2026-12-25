@@ -5,9 +5,6 @@
     (require 'aibo-ui)))
 (declare-function websocket-openp "websocket")
 
-(defcustom aibo:python-command "python"
-  "Python interpreter with the Aibo package installed."
-  :type 'string :group 'aibo)
 (defcustom aibo:auto-start t
   "Start the local server and bouncer when opening an unavailable workspace."
   :type 'boolean :group 'aibo)

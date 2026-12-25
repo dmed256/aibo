@@ -27,11 +27,14 @@ and response schemas.
   messages are supported; unreadable or invalid images reject creation.
 - `POST /api/chats/{id}/messages` appends a message.
 - `PATCH /api/chats/{id}/location` moves a chat and interrupts active work.
-- `PATCH /api/chats/{id}` updates its title or project assignment.
+- `PATCH /api/chats/{id}` updates its title, project assignment, or `pinned` boolean.
+  Pinning again keeps the same position. Archiving removes the pin.
 - `PATCH /api/chats/{id}/status` records a lifecycle transition. Exceptional
   states are `interrupted`, `cancelled`, `error`, and `blocked`; an optional
   `reason` supplies a concise notification and persisted event.
 - `POST /api/chats/{id}/submit` sends `text` and optional local `attachments`.
+  An optional `"combo": {"model": "<model-id>", "effort": "high"}` overrides
+  model settings for this submission without changing saved defaults.
   Missing working directories return 422 and record `blocked` before consuming
   the user message. Fix the location and retry. Each turn uses the location's
   current cwd, including when resuming an existing thread after a move.
@@ -45,7 +48,8 @@ and response schemas.
   invalid attachments return 422 without appending a partial handoff.
   A `message_id` is local to the destination chat and cannot be combined with
   new content. Manager context never substitutes for real image attachments.
-- `GET /api/notifications` returns active, unread, and recent read sections.
+- `GET /api/notifications` returns pinned chats in pin order, separately from
+  active, unread, and recent read sections.
   Unread/read sections sort by notification creation time, newest first;
   later activity in the source chat does not reorder an existing notification.
   `account_usage.remaining_percent` is the lowest remaining percentage across
@@ -65,18 +69,19 @@ recorded as an internal system message; unchanged context does not add history.
 README edits and project reassignment therefore apply when an existing thread
 continues. Role instructions are supplied when the thread is first created.
 
-Conversations default to goal mode; internal shadow chats do not. Chat creation
-accepts `goal: false` to opt out. Submission also accepts `goal`; omitting it keeps
-the current setting, except a new delegation with `m_context` defaults to enabled.
+Only the manual goal command sets a goal. Chat creation, ordinary messages and
+delegations never create or restart goals. Messages can steer an active goal.
 The literal user request supplies a worker's objective, separately from manager
 context. Manager goals scope that request to coordination: an accepted handoff
 finishes their work unless the user explicitly requests monitoring.
-`PUT /api/chats/{id}/goal` with `{"enabled":true}` sets the goal to the last stored
-user message; `{"enabled":false}` clears it. Enabling requires a text message.
+`PUT /api/chats/{id}/goal` with `{"enabled":true}` uses the last stored user
+message. Include `message_id` to select a stored user message in
+that chat. Enabling requires text. `{"enabled":false}` clears the goal.
 Chat responses include `goal_enabled`, native `goal` (objective and status),
-`tokens_used` (cumulative thread tokens), `elapsed_seconds` (completed running
-time), and `running_since` (current running interval, or null). Clients add the
-current interval for a live elapsed display; idle time is excluded.
+`tokens_used` (cumulative thread tokens), `token_usage` (cumulative `cached_input`,
+uncached `input`, and `output`, or null until Codex reports a breakdown),
+`elapsed_seconds` (completed running time), and `running_since` (current running
+interval, or null).
 
 Normal intermediate turns in active/paused goals do not create completion
 notifications. The final turn at goal completion or blockage does. Failed or

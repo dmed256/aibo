@@ -13,7 +13,7 @@ export function GoalButton({
   onGoal?: (chat: ChatSummary, enabled: boolean) => void;
   busy?: boolean;
 }) {
-  const enabled = chat.goal_enabled ?? true;
+  const enabled = chat.goal_enabled === true;
   const status = enabled ? (chat.goal?.status ?? "ready") : "off";
   return (
     <button

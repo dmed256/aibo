@@ -15,6 +15,16 @@
   "Transient Aibo feedback in the echo area."
   :group 'aibo)
 
+(defcustom aibo:python-command "python"
+  "Python interpreter with the Aibo package installed."
+  :type 'string :group 'aibo)
+
+(defcustom aibo:model-combos nil
+  "Ordered (MODEL EFFORT) presets for `aibo:model-select'.
+The first preset is automatic.  An empty list keeps the server settings."
+  :type '(repeat (list (string :tag "Model") (string :tag "Effort")))
+  :group 'aibo)
+
 (defcustom aibo:server-url "http://127.0.0.1:5000"
   "Base URL of aibo-server."
   :type 'string
@@ -188,6 +198,10 @@
 (defface aibo:bot-badge-face
   '((t :foreground "#ffffff" :background "#754993"))
   "Bot badge and selected tab." :group 'aibo)
+
+(defface aibo:goal-badge-face
+  '((t :foreground "#ffffff" :background "#35734d"))
+  "Active goal badge." :group 'aibo)
 
 (defface aibo:user-badge-face
   '((t :foreground "#ffffff" :background "#527da6"))

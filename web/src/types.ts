@@ -11,6 +11,14 @@ export interface Project {
   archived_at: string | null;
 }
 
+export interface Approval {
+  id: string;
+  label: string;
+  title: string;
+  details: string;
+  choices: Record<string, string>;
+}
+
 export type ChatKind = "manager" | "bot";
 export type ChatStatus =
   | "idle"

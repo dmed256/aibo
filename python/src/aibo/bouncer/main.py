@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.websockets import WebSocketDisconnect
 
+from aibo.bouncer.approvals import ApprovalDecision
 from aibo.bouncer.codex import AppServerError, CodexAppServer
 from aibo.common.constants import Env
 from aibo.common.images import read_image
@@ -168,6 +169,17 @@ async def interrupt_turn(
     )
 
 
+@router.post("/approvals/{approval_id}")
+async def decide_approval(
+    request: Request, approval_id: str, body: ApprovalDecision
+) -> dict[str, str]:
+    try:
+        await get_codex(request).decide(approval_id, body.decision)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"status": "ok"}
+
+
 @router.post("/responses")
 async def respond(request: Request, body: ClientResponse) -> dict[str, str]:
     try:
@@ -185,6 +197,7 @@ async def events(websocket: WebSocket) -> None:
     codex: CodexAppServer = websocket.app.state.codex
     try:
         async with codex.events() as queue:
+            await websocket.send_json(codex.approval_snapshot())
             await forward_events(websocket, queue)
     except WebSocketDisconnect:
         return

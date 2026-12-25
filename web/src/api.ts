@@ -29,6 +29,11 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
+  decide: (id: string, decision: string) =>
+    request("/approvals/" + id, {
+      method: "POST",
+      body: JSON.stringify({ decision }),
+    }),
   modelCatalog: () => request<CodexModel[]>("/settings/models/catalog"),
   modelSettings: () => request<ModelSettings>("/settings/models"),
   saveModelSettings: (models: ModelSettings) =>

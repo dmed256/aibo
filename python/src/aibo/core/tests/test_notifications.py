@@ -5,9 +5,51 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aibo.core import workspace
+from aibo.core.tests.fakes import FakeBouncer
 from aibo.db.client import get_db
+from aibo.server.dependencies import get_bouncer
 from aibo.server.events import BouncerEvents, EventHub
 from aibo.server.routes.workspace_routes import router
+
+
+async def test_pin_order_and_notification_independence(db: AsyncSession) -> None:
+    app = FastAPI()
+    app.include_router(router)
+    app.state.event_hub = EventHub()
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_bouncer] = FakeBouncer
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        async def pin_ids() -> list[str]:
+            sidebar = (await client.get("/api/notifications")).json()
+            return [chat["id"] for chat in sidebar["pinned"]]
+
+        first, second, shadow = [
+            (await client.post("/api/chats", json={"kind": kind})).json()["id"]
+            for kind in ["manager", "manager", "shadow"]
+        ]
+        assert await pin_ids() == []
+        for chat_id in [first, second, first]:
+            response = await client.patch(
+                f"/api/chats/{chat_id}", json={"pinned": True}
+            )
+            assert response.status_code == 200
+        hidden = await client.patch(f"/api/chats/{shadow}", json={"pinned": True})
+        assert hidden.status_code == 404
+        await client.patch(f"/api/chats/{second}/status", json={"status": "running"})
+        await client.post(
+            "/api/notifications", json={"chat_id": first, "body": "Ready"}
+        )
+        db.expunge_all()
+        sidebar = (await client.get("/api/notifications")).json()
+        assert [chat["id"] for chat in sidebar["pinned"]] == [first, second]
+        assert [chat["id"] for chat in sidebar["active"]] == [second]
+        assert [item["chat"]["id"] for item in sidebar["unread"]] == [first]
+        await client.patch(f"/api/chats/{first}", json={"pinned": False})
+        assert await pin_ids() == [second]
+        await client.patch(f"/api/chats/{second}", json={"archived": True})
+        assert await pin_ids() == []
 
 
 async def test_visible_api_and_notification_sections(db: AsyncSession) -> None:

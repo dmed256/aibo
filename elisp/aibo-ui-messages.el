@@ -321,6 +321,8 @@ A line in the target takes precedence over one in the Markdown label."
                                      (propertize " " 'face padding-face))))
 		(add-text-properties (point) finish `(line-prefix ,prefix wrap-prefix ,prefix))
 		(goto-char finish)))))))
+    (when user-p
+      (put-text-property message-start (point) 'aibo-goal-message-id (aibo:--get message "id")))
     (insert "\n")
     (put-text-property message-start (point) 'aibo-message-id (aibo:--message-id message))))
 

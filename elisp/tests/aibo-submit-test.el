@@ -132,7 +132,6 @@
         (system-type 'darwin) feedback)
     (unwind-protect
         (cl-letf (((symbol-function 'call-process) (lambda (&rest _) 1))
-                  ((symbol-function 'make-directory) #'ignore)
                   ((symbol-function 'aibo:--echo)
                    (lambda (text &optional error-p) (setq feedback (list text error-p)))))
           (aibo:render-input)
@@ -181,7 +180,30 @@
               (undo 1)
               (should (equal (buffer-substring-no-properties aibo:input-start (point-max)) ""))
               (should (equal aibo:input-attachments (list captured))))))
+      (when captured (delete-file captured))
       (when (get-buffer aibo:input-buffer) (kill-buffer aibo:input-buffer)))))
+
+(ert-deftest aibo-submit-test:clipboard-png-providers ()
+  (dolist (provider '("powershell.exe" "wl-paste" "xclip"))
+    (let ((system-type 'gnu/linux) (process-environment (copy-sequence process-environment))
+          (aibo:input-attachments nil) captured)
+      (setenv "WAYLAND_DISPLAY" "wayland-0")
+      (unwind-protect
+          (cl-letf (((symbol-function 'executable-find)
+                     (lambda (program) (or (equal provider program) (equal program "xclip"))))
+                    ((symbol-function 'call-process)
+                     (lambda (program _input destination _display &rest arguments)
+                       (should (equal program provider))
+                       (should (string-match-p (if (equal provider "powershell.exe")
+                                                   "Get-Clipboard -Format Image" "image/png")
+                                               (car (last arguments))))
+                       (setq captured (cadar destination))
+                       (with-temp-file captured (insert "PNG fixture"))
+                       0))
+                    ((symbol-function 'aibo:render-input) #'ignore))
+            (aibo:attach-clipboard-image)
+            (should (equal aibo:input-attachments (list captured))))
+        (when captured (delete-file captured))))))
 
 (provide 'aibo-submit-test)
 
@@ -189,7 +211,7 @@
   (let* ((aibo-submit-test:personal-mode t)
          (personal-map (make-sparse-keymap))
          (minor-mode-map-alist `((aibo-submit-test:personal-mode . ,personal-map)))
-         (keys '("C-c p c" "C-c p h" "C-c p s" "C-c p p" "C-c p l" "C-c p n"
+         (keys '("C-c p 0" "C-c p c" "C-c p h" "C-c p s" "C-c p p" "C-c p l" "C-c p n"
                  "C-c b" "C-c n 0" "M-/" "M-0" "M-1" "M-9" "C-o" "C-x 0" "C-x 1"
                  "C-x 2" "C-x 3" "C-M-h" "RET")))
     (dolist (key keys) (define-key personal-map (kbd key) #'ignore))

@@ -2,6 +2,7 @@ import { test, expect } from "bun:test";
 import { createElement as h } from "react";
 import { renderToStaticMarkup as render } from "react-dom/server";
 import { compactTokens } from "../src/utils";
+import { ApprovalPanel } from "../src/components/ApprovalPanel";
 import { ChatMetadata } from "../src/components/ChatMetadata";
 import { Composer } from "../src/components/Composer";
 import { Sidebar } from "../src/components/Sidebar";
@@ -27,6 +28,23 @@ const chat = (kind, index) => ({
   messages: [],
 });
 const noop = () => {};
+
+test("approvals show the chat, escaped command, and offered decisions", () => {
+  const approvals = [
+    {
+      id: "request",
+      label: "m0",
+      title: "Command",
+      details: "echo <script>",
+      choices: { decline: "Deny" },
+    },
+  ];
+  const html = render(h(ApprovalPanel, { approvals, report: noop }));
+  expect(html).toContain("m0 needs approval");
+  expect(html).toContain("echo &lt;script&gt;");
+  expect(html).toContain("Deny");
+  expect(html).not.toContain("Allow");
+});
 
 test("MCP formats encoded JSON once and preserves non-JSON output", () => {
   const result = { ok: false, empty: [], value: null };

@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, cast
 from weakref import WeakValueDictionary
 
+from aibo.bouncer.approvals import Approval
+
 logger = logging.getLogger(__name__)
 
 
@@ -58,6 +60,8 @@ class CodexAppServer:
         self.process: asyncio.subprocess.Process | None = None
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self.approvals: dict[str, Approval] = {}
+        self._changes: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._write_lock = asyncio.Lock()
         self._reader_task: asyncio.Task[None] | None = None
@@ -346,6 +350,25 @@ class CodexAppServer:
                         "thread/unsubscribe", {"threadId": thread_id}, timeout=5
                     )
 
+    def approval_snapshot(self) -> dict[str, Any]:
+        return {
+            "method": "aibo/approvals",
+            "params": {
+                "approvals": [item.public() for item in self.approvals.values()]
+            },
+        }
+
+    async def decide(self, approval_id: str, decision: str) -> None:
+        approval = self.approvals.get(approval_id)
+        if approval is None:
+            raise ValueError("This approval is no longer pending")
+        result = approval.result(decision)
+        del self.approvals[approval_id]
+        try:
+            await self.respond(approval.request_id, result=result)
+        finally:
+            self._publish_event(self.approval_snapshot())
+
     async def respond(
         self,
         request_id: int | str,
@@ -355,6 +378,8 @@ class CodexAppServer:
     ) -> None:
         if (result is None) == (error is None):
             raise ValueError("provide exactly one of result or error")
+        if any(item.request_id == request_id for item in self.approvals.values()):
+            raise ValueError("Use the approval decision endpoint")
         message: dict[str, Any] = {"id": request_id}
         if result is not None:
             message["result"] = result
@@ -403,6 +428,9 @@ class CodexAppServer:
                     continue
                 self._publish_event(message)
         finally:
+            self._changes.clear()
+            self.approvals.clear()
+            self._publish_event(self.approval_snapshot())
             error = AppServerError("Codex app-server stopped")
             for future in self._pending.values():
                 if not future.done():
@@ -411,6 +439,45 @@ class CodexAppServer:
     def _publish_event(self, message: dict[str, Any]) -> None:
         params = message.get("params") or {}
         thread_id = params.get("threadId")
+        method = message.get("method")
+        if method in {
+            "item/commandExecution/requestApproval",
+            "item/fileChange/requestApproval",
+            "item/permissions/requestApproval",
+        }:
+            key = (thread_id, params["turnId"], params["itemId"])
+            approval = Approval(message, self._changes.get(key))
+            self.approvals[approval.id] = approval
+            self._publish_event(self.approval_snapshot())
+            return
+        if method == "item/fileChange/patchUpdated":
+            change_key = (thread_id, params["turnId"], params["itemId"])
+            self._changes[change_key] = params["changes"]
+        elif method in {"item/started", "item/completed"}:
+            item = params.get("item")
+            if item and item.get("type") == "fileChange":
+                change_key = (thread_id, params["turnId"], item["id"])
+                if method == "item/started":
+                    self._changes[change_key] = item["changes"]
+                else:
+                    self._changes.pop(change_key, None)
+        if method in {"serverRequest/resolved", "turn/completed", "thread/closed"}:
+            if method != "serverRequest/resolved":
+                for change_key in list(self._changes):
+                    if change_key[0] == thread_id and (
+                        method == "thread/closed"
+                        or change_key[1] == params["turn"]["id"]
+                    ):
+                        del self._changes[change_key]
+            resolved = [
+                approval_id
+                for approval_id, approval in self.approvals.items()
+                if approval.resolved_by(method, params)
+            ]
+            for approval_id in resolved:
+                del self.approvals[approval_id]
+            if resolved:
+                self._publish_event(self.approval_snapshot())
         if thread_id in self._thread_activity:
             if message.get("method") == "thread/closed":
                 self._thread_activity.pop(thread_id, None)

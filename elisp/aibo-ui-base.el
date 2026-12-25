@@ -22,6 +22,7 @@
 (defvar aibo:home-generation 0)
 (defvar aibo:locations nil)
 (defvar aibo:sidebar nil)
+(defvar aibo:approvals nil)
 (defvar aibo:notification-items nil)
 (defvar aibo:input-target nil)
 (defvar aibo:bot-tab-offset 0)
@@ -52,7 +53,6 @@
 (defvar-local aibo:input-start nil)
 (defconst aibo:input-prefix-end 4 "Position after the three control rows.")
 (defvar-local aibo:buffer-chat nil)
-(defvar-local aibo:elapsed-timer nil)
 (defvar-local aibo:header-face-cookies nil)
 (defvar-local aibo:shell-cache nil)
 

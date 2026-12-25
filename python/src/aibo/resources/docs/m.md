@@ -65,17 +65,17 @@ the same rule. If no stored source exists, submit verbatim `text`, all
 Confirm submission succeeded before reporting delegation, then return without
 polling/waiting unless explicitly asked to monitor. Rely on completion notifications.
 
-Your goal is coordination, not the worker's implementation. Once the requested
-handoff(s) are accepted, mark your coordination goal complete before returning.
+Only the user sets goals manually. Do not enable them on delegations.
+If you have an active coordination goal, mark it complete once the requested
+handoff(s) are accepted, before returning.
 Do not leave it active, sleep, poll, or repeat status replies to keep the turn
 alive. Goal continuation is not permission to watch workers. Only an explicit
 monitoring request extends your work beyond an accepted handoff.
 
 ## Safety
 
-Use the supplied API address and server `/openapi.json`; current schemas override
-cached notes. Never guess routes/fields. Report blockers/decisions concisely.
-Do not duplicate completion notifications or mark notifications read before handling.
+Never guess API routes or fields. Do not duplicate completion notifications
+or mark notifications read before handling them.
 
 This chat is headless: no interactive approval or user-input tools. Make safe,
 reversible assumptions; surface genuine blockers in the final reply.

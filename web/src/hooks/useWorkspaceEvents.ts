@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
+import type { Approval } from "../types";
 import type { Workspace } from "../state/workspace";
 
 export function useWorkspaceEvents(
@@ -7,6 +8,7 @@ export function useWorkspaceEvents(
   viewedChatId: string | null | undefined,
   report: (error: unknown) => void,
 ) {
+  const [approvals, setApprovals] = useState<Approval[]>([]);
   const [connected, setConnected] = useState(false);
   useEffect(() => {
     const id = viewedChatId;
@@ -56,7 +58,17 @@ export function useWorkspaceEvents(
       next.addEventListener("message", (message) => {
         if (!current()) return;
         try {
-          if (workspace.titleEvent(JSON.parse(String(message.data)))) return;
+          const event = JSON.parse(String(message.data)) as {
+            kind: string;
+            approvals?: Approval[];
+          };
+          if (event.kind === "approvals" && Array.isArray(event.approvals)) {
+            setApprovals(event.approvals);
+            return;
+          }
+          if (workspace.titleEvent(event)) {
+            return;
+          }
         } catch {
           /* Reconcile malformed events. */
         }
@@ -69,6 +81,7 @@ export function useWorkspaceEvents(
       next.addEventListener("close", () => {
         if (current()) {
           setConnected(false);
+          setApprovals([]);
           reconnect = window.setTimeout(connect, 1000);
         }
       });
@@ -85,5 +98,5 @@ export function useWorkspaceEvents(
     };
   }, [workspace]);
 
-  return connected;
+  return { connected, approvals };
 }

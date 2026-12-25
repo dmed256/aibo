@@ -7,19 +7,50 @@
 (declare-function aibo:open-chat-id "aibo-ui-chat")
 (declare-function aibo:input-mode "aibo-ui-input")
 (declare-function aibo:--sidebar-redisplay "aibo-ui-layout")
+(declare-function aibo:--command-chat "aibo-ui-input")
 
-(defun aibo:--notification-key (index)
-  (aref "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ" index))
+(defvar aibo:pinned-items nil)
+(defconst aibo:pin-keys "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+(defconst aibo:notification-keys "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
-(aibo:--define-keymap aibo:notification-map
-                      (let ((map (make-sparse-keymap)))
-                        (dotimes (index 62)
-                          (let ((item-index index))
-                            (define-key map (char-to-string (aibo:--notification-key index))
-                                        (lambda ()
-                                          (interactive)
-                                          (aibo:open-notification-index item-index)))))
-                        map))
+(defun aibo:--bind-sidebar-keys (map prefix keys command)
+  (dotimes (index (length keys))
+    (let ((item-index index))
+      (define-key map (vconcat prefix (list (aref keys index)))
+                  (lambda () (interactive) (funcall command item-index))))))
+
+(aibo:--define-keymap aibo:notification-map (make-sparse-keymap))
+(aibo:--bind-sidebar-keys aibo:notification-map nil aibo:notification-keys
+                          #'aibo:open-notification-index)
+
+(defun aibo:pin-chat ()
+  "Pin the current chat or the chat at point above active chats."
+  (interactive)
+  (aibo:--set-pinned t))
+
+(defun aibo:unpin-chat ()
+  "Remove the current chat or the chat at point from pinned chats."
+  (interactive)
+  (aibo:--set-pinned :false))
+
+(defun aibo:--set-pinned (pinned)
+  (let ((id (if (or (derived-mode-p 'aibo:sidebar-mode) (equal (buffer-name) aibo:home-buffer))
+                (or (get-text-property (point) 'aibo-chat-id) (user-error "No chat at point"))
+              (aibo:--get (aibo:--command-chat) "id"))))
+    (aibo:api-update-chat
+     id `((pinned . ,pinned))
+     (lambda (chat)
+       (aibo:refresh-sidebar)
+       (message "%s %s" (if (eq pinned t) "Pinned" "Unpinned") (aibo:--chat-label chat))))))
+
+(defun aibo:open-pinned-index (index)
+  (interactive "nPinned chat index: ")
+  (if-let ((chat (nth index aibo:pinned-items)))
+      (aibo:open-chat-id (aibo:--get chat "id"))
+    (user-error "No pinned chat at that index")))
+
+(defun aibo:--sidebar-key (keys index)
+  (if (< index (length keys)) (char-to-string (aref keys index)) " "))
 
 (defun aibo:--wrap-text (text width)
   "Wrap plain TEXT to WIDTH cells, preferring word boundaries."
@@ -40,7 +71,7 @@
                         (equal (aibo:--get chat "id") (aibo:--get aibo:current-chat "id"))))
          (start (point))
          (width aibo:sidebar-width)
-         (key (if (< index 62) (char-to-string (aibo:--notification-key index)) " "))
+         (key (aibo:--sidebar-key aibo:notification-keys index))
          (badge (aibo:--badge chat t))
          (time (aibo:--relative-time timestamp)))
     (insert (propertize key 'face 'aibo:muted-face) "  " badge
@@ -64,47 +95,40 @@
           (forward-line 1))))
     (insert "\n")))
 
-(defun aibo:--insert-active-chat (index chat)
+(defun aibo:--insert-compact-chat (index chat pinned)
   (let* ((start (point))
          (selected (equal (aibo:--get chat "id") (aibo:--get aibo:current-chat "id")))
-         (prefix (concat (if (< index 62) (char-to-string (aibo:--notification-key index)) " ")
+         (prefix (concat (aibo:--sidebar-key (if pinned aibo:pin-keys aibo:notification-keys) index)
                          " " (if selected (propertize "▏" 'face 'aibo:orange-face) " ")
                          (aibo:--badge chat nil t) " "))
          (project (aibo:--get (aibo:--get chat "project") "name"))
-         (title (concat (if project (concat project " · ") "") (aibo:--get chat "title"))))
+         (title (concat (if project (concat project " · ") "") (aibo:--chat-title chat))))
     (insert prefix (propertize (truncate-string-to-width title
                                                          (max 1 (- aibo:sidebar-width 2 (string-width prefix))) nil nil "…")
                                'face 'aibo:muted-face) "\n")
     (add-text-properties start (point)
                          `(aibo-chat-id ,(aibo:--get chat "id")
                                         keymap ,aibo:chat-row-map mouse-face highlight
-                                        help-echo ,title))
+                                        aibo-pinned ,pinned help-echo ,title))
     (when selected
-      (add-face-text-property (+ start 2) (point) 'aibo:selected-face t))
-    (insert "\n")))
+      (add-face-text-property (+ start 2) (point) 'aibo:selected-face t))))
 
-(defun aibo:--sidebar-section (title items index &optional total)
+(defun aibo:--sidebar-section (title items index)
   (setq items (seq-filter (lambda (item) (aibo:--public-chat-p (or (aibo:--get item "chat") item))) items))
-  (insert (propertize (format "# (%d) %s\n" (or total (length items)) title)
-                      'face 'aibo:orange-face))
-  (insert "\n")
-  (dolist (item items)
-    (let* ((notification-p (aibo:--get item "chat"))
-           (chat (or (aibo:--get item "chat") item))
-           (body (if notification-p (aibo:--get item "body") ""))
-           (time (if notification-p
-                     (aibo:--get item "created_at")
-                   (aibo:--get chat "activity_at"))))
-      (setq aibo:notification-items
-            (append aibo:notification-items (list item)))
-      (let ((start (point)))
-        (if (equal title "ACTIVE") (aibo:--insert-active-chat index chat)
-          (aibo:--insert-sidebar-chat index chat body time))
-        (when notification-p
-          (put-text-property start (point) 'aibo-notification-id (aibo:--get item "id"))))
+  (insert (propertize (concat "# " title "\n") 'face 'aibo:orange-face) "\n")
+  (let ((pinned (equal title "PINNED")))
+    (if pinned
+        (setq aibo:pinned-items items)
+      (setq aibo:notification-items (append aibo:notification-items items)))
+    (dolist (item items)
+      (if-let ((chat (aibo:--get item "chat")))
+          (let ((start (point)))
+            (aibo:--insert-sidebar-chat index chat (aibo:--get item "body")
+                                        (aibo:--get item "created_at"))
+            (put-text-property start (point) 'aibo-notification-id (aibo:--get item "id")))
+        (aibo:--insert-compact-chat index item pinned))
       (setq index (1+ index))))
-  ;; Notification cards and empty sections already end with a blank line.
-  (unless (equal (buffer-substring-no-properties (- (point) 2) (point)) "\n\n")
+  (when (and items (member title '("PINNED" "ACTIVE")))
     (insert "\n"))
   index)
 
@@ -114,18 +138,20 @@
   (with-current-buffer (get-buffer-create aibo:sidebar-buffer)
     (unless (derived-mode-p 'aibo:sidebar-mode) (aibo:sidebar-mode))
     (setq-local header-line-format nil)
-    (let ((inhibit-read-only t)
-          (index 0))
+    (let* ((inhibit-read-only t)
+           (pins (aibo:--get sidebar "pinned"))
+           (pin-ids (mapcar (lambda (chat) (aibo:--get chat "id")) pins))
+           (active (seq-remove (lambda (chat) (member (aibo:--get chat "id") pin-ids))
+                               (aibo:--get sidebar "active")))
+           (index 0))
       (aibo:--preserve-view
        (erase-buffer)
-       (setq index (aibo:--sidebar-section
-                    "ACTIVE" (aibo:--get sidebar "active") index))
+       (aibo:--sidebar-section "PINNED" pins 0)
+       (setq index (aibo:--sidebar-section "ACTIVE" active 0))
        (setq index (aibo:--sidebar-section
                     "UNREAD" (aibo:--get sidebar "unread") index))
-       (aibo:--sidebar-section
-	"READ" (seq-take (aibo:--get sidebar "read")
-                         (max 0 (- 50 index))) index
-        (or (aibo:--get sidebar "read_count") (length (aibo:--get sidebar "read"))))))
+       (aibo:--sidebar-section "READ" (seq-take (aibo:--get sidebar "read")
+                                                (max 0 (- 50 index))) index)))
     (dolist (window (get-buffer-window-list (current-buffer) nil t))
       (aibo:--sidebar-redisplay window)))
   (when (get-buffer aibo:input-buffer) (aibo:render-input)))

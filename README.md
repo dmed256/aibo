@@ -46,19 +46,32 @@ Add to your `.emacs` or emacs config:
 
 Start up with `C-M-h` to open up aibo
 
+By default Emacs uses the server's model settings. To select from numbered
+presets, set `aibo:model-combos` in your Emacs config to a list of model and
+effort pairs, e.g. `(setq aibo:model-combos '(("model-a" "high") ("model-b" "medium")))`.
+The first preset (0) is selected automatically.
+
 ## Emacs
 
 | Keybinding | Action |
 | --- | --- |
 | `C-M-h` | Open the workspace or return home |
 | `M-/` | Focus input, repeat to toggle the active chat and a new manager draft |
+| `M-x aibo:model-select` | Enter a preset number and press RET to change models for this chat only during this Emacs session |
+| `M-x aibo:set-goal` | Use the user message at or before point, or the latest user message from input. Sending never creates a goal. |
+| `M-x aibo:stop-goal` | Clear the current chat's goal |
+| `M-x aibo:dictation` | Record via Windows (WSL); C-g sends the clip to ChatGPT using your Codex login and inserts the transcript without submitting the draft |
 | `M-0` | Open a fresh manager draft, create the chat on send |
 | `M-RET` | Send the draft |
 | `RET` | Insert a newline in input, activate a link or selection elsewhere |
 | `C-o` | Switch between chat and input |
 | `C-c C-i` | Attach a clipboard image |
 | `M-m` | Toggle raw/pretty rendering for the message at point |
+| `M-x aibo:pin-chat` / `M-x aibo:unpin-chat` | Pin or unpin the current chat or sidebar row |
+| `C-c p 0` … `9`, then `A` … `Z` | Open a pinned chat in pin order |
+| `C-c n 0` … `9`, then `a` … `z`, `A` … `Z` | Open an active chat or notification, numbered independently |
 | `C-c p s` | Search conversations |
+| `C-c p a` | Review pending approvals |
 | `C-c p h` | Show contextual help |
 | `C-c p c` | Open customization |
 

@@ -264,6 +264,12 @@ textarea::placeholder { color:#797d8a; }
   .palette-detail { max-width:80px; overflow:hidden; text-overflow:ellipsis; }
 }
 
+.approvals { flex:none; max-height:40vh; overflow:auto; background:var(--orange-bg); border-block:1px solid var(--orange); }
+.approvals article { padding:10px 16px; }
+.approvals strong { color:var(--orange); }
+.approvals pre { margin:6px 0 10px; white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; }
+.approvals button { background:var(--panel); margin:0 8px 4px 0; }
+.approvals button:hover { border-color:var(--orange); }
 .workspace-header { flex-shrink:0; background:var(--bg); }
 .workspace-header .chat-metadata { padding:0 16px 8px; margin:0; }
 .breadcrumbs .chat-badge { margin-right:8px; }

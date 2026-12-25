@@ -120,17 +120,27 @@
       (setq body (append body `((project_id . ,project-id)))))
     (aibo:api--request "POST" "/api/chats" body on-success on-error)))
 
-(defun aibo:api-submit (chat-id text attachments on-success &optional on-error)
-  (aibo:api--request
-   "POST" (format "/api/chats/%s/submit?compact=true" chat-id)
-   `((text . ,text) (attachments . ,(vconcat attachments)))
-   on-success on-error))
+(defvar aibo:chat-models (make-hash-table :test #'equal)
+  "Session model overrides by chat ID.  Nil identifies the unsent manager draft.")
 
-(defun aibo:api-set-goal (chat-id enabled on-success)
-  "Set CHAT-ID's goal to its last user message, or disable it."
-  (aibo:api--request
-   "PUT" (format "/api/chats/%s/goal" chat-id)
-   `((enabled . ,(if enabled t :false))) on-success))
+(defun aibo:--model-index (chat-id)
+  (if-let ((selected (gethash chat-id aibo:chat-models)))
+      selected
+    0))
+
+(defun aibo:api-submit (chat-id text attachments on-success &optional on-error)
+  (let ((body `((text . ,text) (attachments . ,(vconcat attachments)))))
+    (when-let ((combo (nth (aibo:--model-index chat-id) aibo:model-combos)))
+      (push `(combo . ((model . ,(car combo)) (effort . ,(cadr combo)))) body))
+    (aibo:api--request
+     "POST" (format "/api/chats/%s/submit?compact=true" chat-id)
+     body on-success on-error)))
+
+(defun aibo:api-set-goal (chat-id enabled on-success &optional message-id)
+  "Set CHAT-ID's goal from MESSAGE-ID or the last user message, or clear it."
+  (let ((body `((enabled . ,(if enabled t :false)))))
+    (when message-id (push (cons 'message_id message-id) body))
+    (aibo:api--request "PUT" (format "/api/chats/%s/goal" chat-id) body on-success)))
 
 (defun aibo:api-get-projects (on-success &optional archived on-error)
   (aibo:api--request

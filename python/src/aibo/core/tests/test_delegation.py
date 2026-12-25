@@ -104,19 +104,21 @@ async def test_handoff(
     assert bouncer.turns[-1]["text"] == expected
     assert bouncer.turns[-1]["attachments"] == paths
     assert sum(m["kind"] == "user" for m in sent.json()["chat"]["messages"]) == 1
-    if text:
-        assert sent.json()["chat"]["goal"]["objective"] == text
+    assert sent.json()["chat"]["goal"] is None
+    assert sent.json()["chat"]["goal_enabled"] is False
     if by_source:
         resumed = await http.post(
             endpoint + "/submit",
             json={"source_message_id": source["id"], "m_context": ""},
         )
         assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["chat"]["goal"] is None
         assert bouncer.turns[-1]["text"] == workspace.delegation_message(text, "")
         assert bouncer.turns[-1]["attachments"] == paths
         users = [m for m in resumed.json()["chat"]["messages"] if m["kind"] == "user"]
         assert len(users) == 2 and users[-1]["data"]["user_message"] == text
         assert users[-1]["data"]["attachments"] == paths
+    assert bouncer.goals == []
     stored = (await http.get(f"/api/chats/{manager.id}")).json()
     stored_source = next(m for m in stored["messages"] if m["id"] == source["id"])
     for field in ("content", "data", "attachments"):

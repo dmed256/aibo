@@ -187,6 +187,8 @@ async def test_missing_rollout(
 ) -> None:
     class OlderBouncer(FakeBouncer):
         async def resume_thread(self, thread_id: str) -> dict[str, Any]:
+            if thread_id != "empty-thread":
+                return await super().resume_thread(thread_id)
             raise BouncerError(
                 f"thread/resume: no rollout found for thread id {thread_id}",
                 status_code=502,
@@ -237,7 +239,10 @@ async def test_missing_rollout(
             assert result.status_code == 200
             assert len(bouncer.started) == 1 and len(bouncer.turns) == 1
             assert persisted["codex_thread_id"] == "thread-1"
-            assert persisted["goal"] == {
+            assert persisted["goal"] is None
+            assert persisted["goal_enabled"] is False
+            manual = await client.put(path + "/goal", json={"enabled": True})
+            assert manual.json()["goal"] == {
                 "objective": "Repair the UI",
                 "status": "unavailable",
             }

@@ -10,6 +10,53 @@
 (declare-function aibo:render-input "aibo-ui-input")
 (declare-function aibo:--echo "aibo-ui-input")
 
+(defconst aibo:approval-buffer "*Aibo approvals*")
+
+(defun aibo:review-approvals ()
+  "Review pending requests without replacing the chat or draft."
+  (interactive)
+  (let ((buffer (get-buffer-create aibo:approval-buffer)))
+    (aibo:--render-approvals buffer)
+    (select-window (display-buffer-in-side-window buffer '((side . bottom) (window-height . 0.4))))))
+
+(defun aibo:--render-approvals (buffer)
+  (with-current-buffer buffer
+    (special-mode)
+    (use-local-map (make-composed-keymap button-buffer-map special-mode-map))
+    (setq-local truncate-lines nil)
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert "Approvals    TAB next action    RET select    q close\n\n")
+      (unless aibo:approvals (insert "No pending requests.\n"))
+      (dolist (request aibo:approvals)
+        (insert (propertize (format "%s  %s" (aibo:--get request "label") (aibo:--get request "title"))
+                            'face 'aibo:orange-face)
+                "\n" (aibo:--get request "details") "\n\n")
+        (maphash (lambda (decision label)
+                   (insert-text-button label 'follow-link t 'action #'aibo:--decide-approval
+                                       'request request 'decision decision)
+                   (insert "    "))
+                 (aibo:--get request "choices"))
+        (insert "\n\n"))
+      (goto-char (point-min)))))
+
+(defun aibo:--decide-approval (button)
+  (let* ((request (button-get button 'request))
+         (id (aibo:--get request "id"))
+         (decision (button-get button 'decision))
+         (prompt (format "%s for %s? " (button-label button) (aibo:--get request "label"))))
+    (when (and (yes-or-no-p prompt) (memq request aibo:approvals))
+      (aibo:api--request "POST" (concat "/api/approvals/" id) (list :decision decision)
+                         (lambda (_result) (aibo:--echo "Decision sent"))))))
+
+(defun aibo:--set-approvals (requests)
+  (setq aibo:approvals requests)
+  (when-let ((buffer (get-buffer aibo:approval-buffer)))
+    (aibo:--render-approvals buffer))
+  (when (get-buffer aibo:input-buffer) (aibo:render-input))
+  (when requests
+    (aibo:--echo (format "%s needs approval. Review with C-c p a" (aibo:--get (car requests) "label")))))
+
 (defun aibo:--refresh-event-state (&optional on-complete)
   "Reconcile visible state without navigating; call ON-COMPLETE after success."
   (when (timerp aibo:refresh-timer) (cancel-timer aibo:refresh-timer))
@@ -60,6 +107,7 @@
 (defun aibo:--connection-changed (state)
   (if (eq state 'reconnecting)
       (progn
+        (when aibo:approvals (aibo:--set-approvals nil))
         (cl-incf aibo:refresh-generation)
         (setq aibo:reconcile-callback nil aibo:refresh-inflight nil aibo:refresh-again nil)
         (aibo:--echo "Reconnecting… · existing conversation and draft preserved"))
@@ -95,9 +143,10 @@
       (aibo:render-input))))
 
 (defun aibo:--handle-event (event)
-  (if (equal (aibo:--get event "kind") "chat_title_updated")
-      (aibo:--update-title event)
-    (aibo:--handle-workspace-event event)))
+  (pcase (aibo:--get event "kind")
+    ("approvals" (aibo:--set-approvals (aibo:--get event "approvals")))
+    ("chat_title_updated" (aibo:--update-title event))
+    (_ (aibo:--handle-workspace-event event))))
 
 (defun aibo:--handle-workspace-event (event)
   (when (equal (aibo:--get event "kind") "notification_created")

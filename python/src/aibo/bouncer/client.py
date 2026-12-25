@@ -83,6 +83,11 @@ class BouncerClient:
         )
         return str(response["title"])
 
+    async def decide_approval(self, approval_id: str, decision: str) -> None:
+        await self._request(
+            "POST", f"/approvals/{approval_id}", json={"decision": decision}
+        )
+
     async def interrupt(self, *, thread_id: str, turn_id: str) -> None:
         await self._request("POST", f"/threads/{thread_id}/turns/{turn_id}/interrupt")
 

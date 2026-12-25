@@ -9,6 +9,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { AiboLinkContext } from "./markdownLinks";
+import { ApprovalPanel } from "./components/ApprovalPanel";
 import { Badge } from "./components/Badge";
 import { ChatMetadata } from "./components/ChatMetadata";
 import CommandPalette from "./components/CommandPalette";
@@ -150,7 +151,11 @@ export default function App() {
     [workspace, report],
   );
 
-  const connected = useWorkspaceEvents(workspace, viewedChatId, report);
+  const { connected, approvals } = useWorkspaceEvents(
+    workspace,
+    viewedChatId,
+    report,
+  );
 
   useReadingPosition(
     content,
@@ -312,6 +317,9 @@ export default function App() {
               />
             )}
           </header>
+          {approvals.length > 0 && (
+            <ApprovalPanel approvals={approvals} report={report} />
+          )}
           <section
             ref={content}
             id="content"

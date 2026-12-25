@@ -16,7 +16,12 @@ class Header(unittest.TestCase):
         probe.write_text('''
 (with-selected-window aibo:main-window
   (let ((chat (copy-hash-table aibo:buffer-chat))
-        (message (make-hash-table :test #'equal)))
+        (message (make-hash-table :test #'equal))
+        (usage (make-hash-table :test #'equal)))
+    (puthash "cached_input" 25000000 usage)
+    (puthash "input" 50000 usage)
+    (puthash "output" 3000 usage)
+    (puthash "token_usage" usage chat)
     (puthash "kind" "assistant" message)
     (puthash "content" (mapconcat (lambda (n) (format "Message line %d" n))
                                  (number-sequence 1 150) "\\n") message)
@@ -59,8 +64,11 @@ class Header(unittest.TestCase):
                         self.assertEqual(before['lines'][row][36:], after['lines'][row][36:])
                         self.assertEqual(before['cells'][row][36:], after['cells'][row][36:])
                     self.assertIn('Make the three panels stable', after['lines'][0])
-                    for label in ('project', 'goal', 'tokens', 'elapsed'):
-                        self.assertIn(label, after['lines'][1])
+                    metadata = after['lines'][1][36:]
+                    for label in ('project', 'cached input  25m', 'input  50k', 'output  3k'):
+                        self.assertIn(label, metadata)
+                    self.assertNotIn('goal', metadata)
+                    self.assertNotIn('elapsed', metadata)
                     self.assertNotEqual(before['lines'][3][36:], after['lines'][3][36:])
                 finally:
                     (directory / f'{columns}x{rows}.vt').write_text(raw)

@@ -93,7 +93,6 @@ async def create_chat(
     m_context: str | None = None,
     location_id: UUID | None = None,
     project_id: UUID | None = None,
-    goal: bool = True,
 ) -> ChatModel:
     number = await allocate_chat_number(db, kind) if kind != ChatKind.SHADOW else None
     chat = ChatModel(
@@ -103,7 +102,6 @@ async def create_chat(
         title=title.strip() or "New chat",
         location_id=None if kind == ChatKind.MANAGER else location_id,
         project_id=project_id,
-        goal_enabled=goal and kind != ChatKind.SHADOW,
     )
     db.add(chat)
     await db.flush()

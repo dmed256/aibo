@@ -124,29 +124,31 @@
   (concat (propertize (format " %s " label) 'face (or label-face 'aibo:location-face))
           (propertize (format " %s " value) 'face (or value-face 'aibo:metadata-value-face))))
 
+(defun aibo:--token-count (tokens)
+  (cond ((>= tokens 1000000) (format "%dm" (/ tokens 1000000)))
+        ((>= tokens 1000) (format "%dk" (/ tokens 1000)))
+        (t (number-to-string tokens))))
+
+(defun aibo:--token-badges (chat)
+  (if-let ((usage (aibo:--get chat "token_usage")))
+      (concat (aibo:--metadata-badge "cached input" (aibo:--token-count (aibo:--get usage "cached_input")))
+              " " (aibo:--metadata-badge "input" (aibo:--token-count (aibo:--get usage "input")))
+              " " (aibo:--metadata-badge "output" (aibo:--token-count (aibo:--get usage "output"))))
+    (when-let ((total (aibo:--get chat "tokens_used")))
+      (aibo:--metadata-badge "tokens" (aibo:--token-count total)))))
+
 (defun aibo:--chat-metadata (chat &optional width)
   "Format pinned metadata; shorten long project names to fit WIDTH."
-  (let* ((tokens (or (aibo:--get chat "tokens_used") 0))
-         (seconds (or (aibo:--get chat "elapsed_seconds") 0))
-         (started (aibo:--get chat "running_since"))
-         (project (or (aibo:--get (aibo:--get chat "project") "name") "—"))
-         (goal (if (gethash "goal_enabled" chat t)
-                   (or (aibo:--get (aibo:--get chat "goal") "status") "ready")
-                 "off")))
-    (when started
-      (setq seconds (+ seconds (max 0 (float-time (time-subtract
-                                                   (current-time) (date-to-time started)))))))
-    (let ((tail (concat
-                 " " (aibo:--metadata-badge "goal" goal)
-                 " " (aibo:--metadata-badge "tokens"
-                                            (if (< tokens 1000) (number-to-string tokens) (format "%dk" (/ tokens 1000))))
-                 " " (aibo:--metadata-badge "elapsed"
-                                            (cond ((< seconds 60) (format "%ds" seconds))
-                                                  ((< seconds 3600) (format "%dm" (/ seconds 60)))
-                                                  (t (format "%dh" (/ seconds 3600))))))))
-      (concat (aibo:--metadata-badge
-               "project" (if width (truncate-string-to-width project (max 1 (- width (string-width tail) 11)) nil nil "…")
-                           project)) tail))))
+  (let* ((project (or (aibo:--get (aibo:--get chat "project") "name") "—"))
+         (tail (concat
+                (when (and (eq t (aibo:--get chat "goal_enabled"))
+                           (equal (aibo:--get (aibo:--get chat "goal") "status") "active"))
+                  (concat " " (aibo:--metadata-badge "goal" "enabled" 'aibo:goal-badge-face)))
+                (when-let ((tokens (aibo:--token-badges chat)))
+                  (concat " " tokens)))))
+    (concat (aibo:--metadata-badge
+             "project" (if width (truncate-string-to-width project (max 1 (- width (string-width tail) 11)) nil nil "…")
+                         project)) tail)))
 
 (defun aibo:--chat-header (metadata-p)
   "Return a window-sized pinned header, evaluated separately in each window."
@@ -157,16 +159,6 @@
                            (propertize (aibo:--chat-title aibo:buffer-chat) 'face 'aibo:orange-face)))))
       (propertize (truncate-string-to-width text width nil ?\s "…")
                   'help-echo (substring-no-properties text)))))
-
-(defun aibo:--stop-elapsed-timer ()
-  (when (timerp aibo:elapsed-timer) (cancel-timer aibo:elapsed-timer))
-  (setq aibo:elapsed-timer nil))
-
-(defun aibo:--tick-elapsed (buffer)
-  "Redisplay pinned usage without modifying message text or scroll positions."
-  (when (buffer-live-p buffer)
-    (with-current-buffer buffer
-      (force-mode-line-update))))
 
 (defun aibo:--chat-anchor (position)
   "Remember a message-relative POSITION across changes earlier in the chat."
@@ -275,10 +267,7 @@ PRESERVE-VIEW suppresses automatic following during a formatting toggle."
             (unless (or preserve-view (get-buffer-window-list buffer nil t))
               (goto-char (point-max))))
           (setq aibo:rendered-body body))
-        (aibo:--stop-elapsed-timer)
-        (when (aibo:--get chat "running_since")
-          (setq aibo:elapsed-timer (run-with-timer 1 1 #'aibo:--tick-elapsed buffer))
-          (add-hook 'kill-buffer-hook #'aibo:--stop-elapsed-timer nil t)))
+        (force-mode-line-update))
       (when (equal (aibo:--get aibo:input-target "id") (aibo:--get chat "id"))
         (setq aibo:input-target chat))
       (if background
@@ -354,7 +343,8 @@ PRESERVE-VIEW suppresses automatic following during a formatting toggle."
   (interactive)
   (if-let ((chat-id (get-text-property (point) 'aibo-chat-id)))
       (progn
-        (when (derived-mode-p 'aibo:sidebar-mode)
+        (when (and (derived-mode-p 'aibo:sidebar-mode)
+                   (not (get-text-property (point) 'aibo-pinned)))
           (aibo:api-read-chat-notifications chat-id (lambda (_response) (aibo:refresh-sidebar))))
         (aibo:open-chat-id chat-id))
     (user-error "No chat at point")))

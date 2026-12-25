@@ -11,6 +11,7 @@
   "Reload all Aibo source code and reconnect, preserving drafts and windows."
   (interactive)
   (aibo:api-disconnect-events)
+  (when aibo:approvals (aibo:--set-approvals nil))
   (cl-incf aibo:refresh-generation)
   (when (timerp aibo:refresh-timer) (cancel-timer aibo:refresh-timer))
   (setq aibo:refresh-timer nil aibo:refresh-inflight nil aibo:refresh-again nil
@@ -32,8 +33,10 @@
 (when (eq (lookup-key global-map (kbd "M-0")) #'aibo:new-manager-chat)
   (global-unset-key (kbd "M-0")))
 (dolist (map (list aibo:chat-mode-map aibo:input-mode-map))
+  (aibo:--bind-sidebar-keys map (kbd "C-c p") aibo:pin-keys #'aibo:open-pinned-index)
   (define-key map (kbd "M-0") #'aibo:new-manager-chat)
   (define-key map (kbd "C-c b") #'aibo:manager-dispatch)
+  (define-key map (kbd "C-c p a") #'aibo:review-approvals)
   (define-key map (kbd "C-c p n") #'aibo:focus-sidebar)
   (define-key map (kbd "C-c p l") #'aibo:locations-page)
   (define-key map (kbd "C-c p p") #'aibo:projects-page)

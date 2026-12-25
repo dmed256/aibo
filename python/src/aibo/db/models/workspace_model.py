@@ -62,12 +62,13 @@ class ChatModel(TimestampMixin, BaseDBModel):
     )
     active_turn_id: orm.Mapped[str | None] = orm.mapped_column(sa.String(100))
     goal_enabled: orm.Mapped[bool] = orm.mapped_column(
-        default=True, server_default=sa.true()
+        default=False, server_default=sa.false()
     )
     goal: orm.Mapped[dict[str, Any] | None] = orm.mapped_column(sa.JSON)
     tokens_used: orm.Mapped[int] = orm.mapped_column(
         sa.BigInteger, default=0, server_default="0"
     )
+    token_usage: orm.Mapped[dict[str, int] | None] = orm.mapped_column(sa.JSON)
     elapsed_seconds: orm.Mapped[float] = orm.mapped_column(
         default=0, server_default="0"
     )
@@ -96,6 +97,9 @@ class ChatModel(TimestampMixin, BaseDBModel):
     )
     last_status_change_at: orm.Mapped[dt.datetime] = orm.mapped_column(
         sa.DateTime(timezone=True), default=now_utc
+    )
+    pinned_at: orm.Mapped[dt.datetime | None] = orm.mapped_column(
+        sa.DateTime(timezone=True)
     )
     archived_at: orm.Mapped[dt.datetime | None] = orm.mapped_column(
         sa.DateTime(timezone=True)

@@ -64,7 +64,6 @@ async def create_chat(
         m_context=request.m_context,
         location_id=request.location_id,
         project_id=request.project_id,
-        goal=request.goal,
     )
     await db.commit()
     response = schemas.Chat.from_model(chat)
@@ -135,6 +134,10 @@ async def update_chat(
         chat.project_id = body.project_id
     if body.archived is not None:
         chat.archived_at = now_utc() if body.archived else None
+    if chat.archived_at is not None or body.pinned is False:
+        chat.pinned_at = None
+    elif body.pinned and chat.pinned_at is None:
+        chat.pinned_at = now_utc()
     title_event = {
         "kind": "chat_title_updated",
         "chat_id": str(chat.id),
