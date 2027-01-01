@@ -2,8 +2,16 @@ import datetime as dt
 from pathlib import Path
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 
+from aibo.common.images import message_image_paths, without_image_result
 from aibo.core.workspace import (
     ChatKind,
     ChatStatus,
@@ -48,11 +56,11 @@ class Message(BaseModel):
     data: dict[str, object]
     created_at: dt.datetime
 
+    _strip_saved_image = field_validator("data")(without_image_result)
+
     @computed_field
     def attachments(self) -> list[Attachment]:
-        paths = self.data.get("attachments")
-        if not isinstance(paths, list):
-            return []
+        paths = message_image_paths(self.data)
         result = []
         for index, raw in enumerate(paths):
             if not isinstance(raw, str):

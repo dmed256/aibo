@@ -15,6 +15,7 @@ from sqlalchemy.orm import aliased, selectinload
 from websockets.client import connect
 
 from aibo.bouncer.client import BouncerClient, BouncerError
+from aibo.common.images import without_image_result
 from aibo.core import workspace
 from aibo.db.client import get_async_engine, get_session
 from aibo.db.models import ChatMessageModel, ChatModel, NotificationModel
@@ -377,7 +378,7 @@ class BouncerEvents:
         # Also reject deltas from an older bouncer during rolling upgrades.
         if method and method.lower().endswith("delta"):
             return None
-        params = event.get("params") or {}
+        params = without_image_result(event.get("params") or {})
         thread_id = params.get("threadId")
         if method == "aibo/approvals":
             approvals = params["approvals"]

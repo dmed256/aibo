@@ -9,7 +9,12 @@ from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aibo.common.constants import Env
-from aibo.common.images import MAX_IMAGE_BYTES, image_type, read_image
+from aibo.common.images import (
+    MAX_IMAGE_BYTES,
+    image_type,
+    message_image_paths,
+    read_image,
+)
 from aibo.core import workspace
 from aibo.db.client import get_db
 from aibo.db.models import ChatMessageModel, ChatModel
@@ -117,12 +122,8 @@ async def message_attachment(
             ChatModel.kind != workspace.ChatKind.SHADOW,
         )
     )
-    paths = message.data.get("attachments") if message else None
-    if (
-        not isinstance(paths, list)
-        or not 0 <= index < len(paths)
-        or not isinstance(paths[index], str)
-    ):
+    paths = message_image_paths(message.data) if message else []
+    raw = paths[index] if 0 <= index < len(paths) else None
+    if not isinstance(raw, str):
         raise not_found("attachment")
-    path = Path(paths[index])
-    return image_response(path)
+    return image_response(Path(raw))

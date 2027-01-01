@@ -5,6 +5,7 @@ import stat
 import warnings
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 from PIL import Image
 
@@ -15,6 +16,28 @@ IMAGE_TYPES = {
     "GIF": "image/gif",
     "WEBP": "image/webp",
 }
+
+
+def without_image_result(data: dict[str, Any]) -> dict[str, Any]:
+    """Avoid duplicating a saved image as base64 in events and history."""
+    item = data.get("item")
+    if isinstance(item, dict) and item.get("type") == "imageGeneration":
+        path = item.get("savedPath")
+        if isinstance(path, str) and Path(path).is_absolute() and "result" in item:
+            return {**data, "item": {k: v for k, v in item.items() if k != "result"}}
+    return data
+
+
+def message_image_paths(data: dict[str, object]) -> list[object]:
+    """Expose viewed and generated images as attachments, including historical events."""
+    attachments = data.get("attachments")
+    paths = list(attachments) if isinstance(attachments, list) else []
+    item = data.get("item")
+    if isinstance(item, dict) and item.get("type") in ("imageView", "imageGeneration"):
+        path = item.get("savedPath" if item["type"] == "imageGeneration" else "path")
+        if isinstance(path, str) and Path(path).is_absolute() and path not in paths:
+            paths.append(path)
+    return paths
 
 
 def image_type(content: bytes) -> str:

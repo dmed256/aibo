@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+import sqlalchemy as sa
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,12 +14,14 @@ from aibo.common.constants import Env
 from aibo.core import workspace
 from aibo.core.tests.fakes import FakeBouncer
 from aibo.db.client import get_db
+from aibo.db.models import ChatMessageModel
 from aibo.server.dependencies import get_bouncer
 from aibo.server.routes.attachments import image_response
 from aibo.server.routes.workspace_routes import router
 
 
-async def test_reject_non_images(db: AsyncSession, tmp_path: Path) -> None:
+@pytest.mark.parametrize("view", [False, True])
+async def test_reject_non_images(db: AsyncSession, tmp_path: Path, view: bool) -> None:
     app = FastAPI()
     app.include_router(router)
     bouncer = FakeBouncer()
@@ -39,9 +42,13 @@ async def test_reject_non_images(db: AsyncSession, tmp_path: Path) -> None:
     message = await workspace.append_message(
         db,
         chat,
-        kind=workspace.MessageKind.USER,
+        kind=workspace.MessageKind.EVENT if view else workspace.MessageKind.USER,
         content="Inspect",
-        data={"attachments": [str(path)]},
+        data=(
+            {"item": {"type": "imageView", "path": str(path)}}
+            if view
+            else {"attachments": [str(path)]}
+        ),
     )
     await db.commit()
     before = len(chat.messages)
@@ -55,10 +62,10 @@ async def test_reject_non_images(db: AsyncSession, tmp_path: Path) -> None:
             response = await client.get(url)
             assert response.status_code == 422
             assert "SYNTHETIC" not in response.text
-        for body in (
-            {"text": "Inspect", "attachments": [str(path)]},
-            {"message_id": str(message.id)},
-        ):
+        bodies = [{"text": "Inspect", "attachments": [str(path)]}]
+        if not view:
+            bodies.append({"message_id": str(message.id)})
+        for body in bodies:
             response = await client.post(f"/api/chats/{chat.id}/submit", json=body)
             assert response.status_code == 422
         response = await client.post(
@@ -70,7 +77,14 @@ async def test_reject_non_images(db: AsyncSession, tmp_path: Path) -> None:
             },
         )
         assert response.status_code == 422
-    assert len(chat.messages) == before
+    assert (
+        await db.scalar(
+            sa.select(sa.func.count())
+            .select_from(ChatMessageModel)
+            .where(ChatMessageModel.chat_id == chat.id)
+        )
+        == before
+    )
     assert not bouncer.started and not bouncer.turns
 
 
@@ -107,7 +121,10 @@ def test_response_snapshot(tmp_path: Path, png: bytes) -> None:
     assert response.headers["content-type"] == "image/png"
 
 
-async def test_message_images(db: AsyncSession, tmp_path: Path, png: bytes) -> None:
+@pytest.mark.parametrize("event", [None, "imageView", "imageGeneration"])
+async def test_message_images(
+    db: AsyncSession, tmp_path: Path, png: bytes, event: str | None
+) -> None:
     app = FastAPI()
     app.include_router(router)
 
@@ -117,21 +134,27 @@ async def test_message_images(db: AsyncSession, tmp_path: Path, png: bytes) -> N
     app.dependency_overrides[get_db] = test_db
     image = tmp_path / "Emacs clipboard.png"
     image.write_bytes(png)
+    data: dict[str, object] = {"attachments": [str(image)]}
+    if event == "imageView":
+        data = {"item": {"type": event, "path": str(image)}}
+    elif event == "imageGeneration":
+        data = {"item": {"type": event, "savedPath": str(image), "result": "base64"}}
+    kind = workspace.MessageKind.EVENT if event else workspace.MessageKind.USER
     chat = await workspace.create_chat(db, kind=workspace.ChatKind.MANAGER)
     message = await workspace.append_message(
         db,
         chat,
-        kind=workspace.MessageKind.USER,
+        kind=kind,
         content="",
-        data={"attachments": [str(image)]},
+        data=data,
     )
     shadow = await workspace.create_chat(db, kind=workspace.ChatKind.SHADOW)
     private = await workspace.append_message(
         db,
         shadow,
-        kind=workspace.MessageKind.USER,
+        kind=kind,
         content="",
-        data={"attachments": [str(image)]},
+        data=data,
     )
     await db.commit()
     async with AsyncClient(
@@ -141,7 +164,11 @@ async def test_message_images(db: AsyncSession, tmp_path: Path, png: bytes) -> N
         saved = next(
             item for item in response["messages"] if item["id"] == str(message.id)
         )
-        assert saved["data"]["attachments"] == [str(image)]
+        if event == "imageGeneration":
+            assert saved["data"]["item"] == {"type": event, "savedPath": str(image)}
+            assert message.data == data
+        else:
+            assert saved["data"] == data
         preview = saved["attachments"][0]
         assert preview["name"] == image.name
         assert preview["size"] == len(png)
