@@ -23,16 +23,31 @@ from aibo.db.models import ChatMessageModel, ChatModel, NotificationModel
 logger = logging.getLogger(__name__)
 
 
-def latest_completion(chat: ChatModel) -> ChatMessageModel | None:
-    return next(
-        (
-            m
-            for m in reversed(chat.messages)
-            if m.data.get("event") == "turn/completed"
-            and m.data.get("current_turn", True)
-        ),
-        None,
+def rate_limited(turn: dict[str, Any]) -> bool:
+    error = turn.get("error") or {}
+    info = error.get("codexErrorInfo") or {}
+    return (
+        turn.get("status") == "failed"
+        and isinstance(info, dict)
+        and (info.get("responseTooManyFailedAttempts") or {}).get("httpStatusCode")
+        == 429
     )
+
+
+async def latest_completion(
+    db: AsyncSession, chat: ChatModel
+) -> ChatMessageModel | None:
+    completion: ChatMessageModel | None = await db.scalar(
+        sa.select(ChatMessageModel)
+        .where(
+            ChatMessageModel.chat_id == chat.id,
+            ChatMessageModel.data["event"].as_string() == "turn/completed",
+            sa.func.coalesce(ChatMessageModel.data["current_turn"].as_boolean(), True),
+        )
+        .order_by(ChatMessageModel.created_at.desc(), ChatMessageModel.id.desc())
+        .limit(1)
+    )
+    return completion
 
 
 async def sync_approvals(db: AsyncSession, approvals: list[dict[str, Any]]) -> None:
@@ -196,7 +211,9 @@ class BouncerEvents:
             active_chats = list(
                 (
                     await db.scalars(
-                        sa.select(ChatModel).where(
+                        sa.select(ChatModel)
+                        .options(raiseload(ChatModel.messages))
+                        .where(
                             sa.or_(
                                 ChatModel.status.in_(
                                     [
@@ -267,6 +284,7 @@ class BouncerEvents:
                     async with get_session() as db:
                         current = await db.scalar(
                             sa.select(ChatModel)
+                            .options(raiseload(ChatModel.messages))
                             .where(ChatModel.id == chat.id)
                             .with_for_update()
                         )
@@ -300,7 +318,7 @@ class BouncerEvents:
                 logger.exception("Could not repair notifications")
 
     async def _repair_notifications(self) -> None:
-        """Recover committed completions and abandoned shadow startup claims."""
+        """Recover local notifications and finish legacy shadow startup claims."""
         shadow = aliased(ChatModel)
         async with get_session() as db:
             missing = (
@@ -314,6 +332,7 @@ class BouncerEvents:
                         ChatMessageModel.data["notification_ready"]
                         .as_boolean()
                         .is_(True),
+                        ChatMessageModel.data["notification_id"].as_string().is_(None),
                         ~sa.exists().where(
                             shadow.shadow_for_turn_id
                             == ChatMessageModel.data["turn"]["id"].as_string()
@@ -346,7 +365,7 @@ class BouncerEvents:
                 ).all()
             )
         for chat_id, data in missing:
-            await self._launch_shadow(chat_id, data["turn"])
+            await self._notify_completion(chat_id, data["turn"])
         for shadow_id in abandoned:
             async with get_session() as db:
                 await self._fail_shadow(
@@ -357,7 +376,11 @@ class BouncerEvents:
     async def _fail_shadow(
         self, db: AsyncSession, shadow_id: UUID, reason: str, *, abandoned: bool = False
     ) -> NotificationModel | None:
-        query = sa.select(ChatModel).where(ChatModel.id == shadow_id)
+        query = (
+            sa.select(ChatModel)
+            .options(selectinload(ChatModel.messages))
+            .where(ChatModel.id == shadow_id)
+        )
         if abandoned:
             query = query.where(
                 ChatModel.status.in_(
@@ -439,6 +462,7 @@ class BouncerEvents:
         async with get_session() as db:
             chat = await db.scalar(
                 sa.select(ChatModel)
+                .options(raiseload(ChatModel.messages))
                 .where(ChatModel.codex_thread_id == thread_id)
                 .limit(1)
                 .with_for_update()
@@ -473,11 +497,11 @@ class BouncerEvents:
                 "params": params,
             }
             if method == "turn/completed":
-                await self._launch_shadow(chat.id, params["turn"])
+                await self._notify_completion(chat.id, params["turn"])
             elif method == "thread/goal/updated" and not chat.active_turn_id:
-                completed = latest_completion(chat)
+                completed = await latest_completion(db, chat)
                 if completed and completed.data.get("notification_ready"):
-                    await self._launch_shadow(chat.id, completed.data["turn"])
+                    await self._notify_completion(chat.id, completed.data["turn"])
             return visible_event
 
     async def _apply(
@@ -496,7 +520,7 @@ class BouncerEvents:
                 chat.goal.get("status") in ("complete", "blocked")
                 and not chat.active_turn_id
             ):
-                completed = latest_completion(chat)
+                completed = await latest_completion(db, chat)
                 previous_goal = (completed.data.get("goal") or {}) if completed else {}
                 if (
                     completed
@@ -541,13 +565,16 @@ class BouncerEvents:
             }.get(turn.get("status"), workspace.ChatStatus.ERROR)
             turn_external_id = f"turn:{turn.get('id')}:completed"
             if not await self._has_message(db, chat.id, turn_external_id):
-                current_turn = chat.active_turn_id or next(
-                    (
-                        message.data.get("turn_id")
-                        for message in reversed(chat.messages)
-                        if message.data.get("event") == "turn_started"
-                    ),
-                    None,
+                current_turn = chat.active_turn_id or await db.scalar(
+                    sa.select(ChatMessageModel.data["turn_id"].as_string())
+                    .where(
+                        ChatMessageModel.chat_id == chat.id,
+                        ChatMessageModel.data["event"].as_string() == "turn_started",
+                    )
+                    .order_by(
+                        ChatMessageModel.created_at.desc(), ChatMessageModel.id.desc()
+                    )
+                    .limit(1)
                 )
                 if current_turn is None or current_turn == turn.get("id"):
                     chat.active_turn_id = None
@@ -562,6 +589,11 @@ class BouncerEvents:
                         if detail
                         else "The turn could not continue."
                     )
+                    if rate_limited(turn):
+                        content = (
+                            "Codex was rate-limited (HTTP 429). Wait before sending "
+                            "again; Aibo has not automatically retried this turn."
+                        )
                 await workspace.append_message(
                     db,
                     chat,
@@ -673,105 +705,70 @@ class BouncerEvents:
             db, chat=origin, body=body, source_chat_id=shadow.id
         )
 
-    async def _launch_shadow(self, source_chat_id: UUID, turn: dict[str, Any]) -> None:
+    async def _notify_completion(
+        self, source_chat_id: UUID, turn: dict[str, Any]
+    ) -> None:
+        """Store a bounded excerpt without making a model request."""
         turn_id = str(turn["id"])
         async with get_session() as db:
             source = await db.scalar(
                 sa.select(ChatModel)
-                .options(
-                    selectinload(ChatModel.messages), selectinload(ChatModel.location)
-                )
+                .options(raiseload(ChatModel.messages))
                 .where(ChatModel.id == source_chat_id)
                 .with_for_update()
             )
             if not source:
                 return
-            completed = next(
-                (
-                    m
-                    for m in source.messages
-                    if m.external_id == f"turn:{turn_id}:completed"
-                ),
-                None,
+            completed = await db.scalar(
+                sa.select(ChatMessageModel).where(
+                    ChatMessageModel.chat_id == source.id,
+                    ChatMessageModel.external_id == f"turn:{turn_id}:completed",
+                )
             )
-            if not completed or not completed.data.get("notification_ready"):
+            if (
+                not completed
+                or not completed.data.get("notification_ready")
+                or completed.data.get("notification_id")
+            ):
                 return
-            existing = await db.scalar(
+            # Old releases may already have claimed this turn for a shadow.
+            if await db.scalar(
                 sa.select(ChatModel.id).where(ChatModel.shadow_for_turn_id == turn_id)
-            )
-            if existing:
+            ):
                 return
-            final_message = next(
-                (
-                    message.content
-                    for message in reversed(source.messages)
-                    if message.kind == workspace.MessageKind.ASSISTANT
-                    and message.data.get("turn_id") == turn_id
-                ),
-                "",
-            )
-            prompt = (
-                f"{workspace.chat_label(source)} ended with status "
-                f"{turn.get('status', 'unknown')}. Write its notification.\n\n"
-                f"Final assistant message:\n{final_message or 'No final assistant message was recorded.'}"
-            )
-            shadow = await workspace.create_chat(
-                db,
-                kind=workspace.ChatKind.SHADOW,
-                title=f"Notification for {workspace.chat_label(source)}",
-                user_message=prompt,
-                location_id=source.location_id,
-                project_id=source.project_id,
-            )
-            shadow.origin_chat_id = source.id
-            shadow.shadow_for_turn_id = turn_id
-            shadow.messages[-1].data = {
-                "outcome": final_message,
-                "source_status": turn.get("status"),
-            }
-            await workspace.set_status(db, shadow, workspace.ChatStatus.QUEUED)
-            await db.commit()
-
-            try:
-                if not source.location:
-                    raise BouncerError("source chat has no location")
-                response = await asyncio.wait_for(
-                    self.client.start_thread(
-                        cwd=source.location.path,
-                        instructions=shadow.messages[0].content,
-                    ),
-                    timeout=30,
-                )
-                await db.refresh(shadow, with_for_update=True)
-                if shadow.status != workspace.ChatStatus.QUEUED:
-                    return
-                shadow.codex_thread_id = response["thread"]["id"]
-                await db.commit()
-                thread_id = shadow.codex_thread_id
-                if not thread_id:
-                    raise KeyError("thread.id")
-                response = await asyncio.wait_for(
-                    self.client.start_turn(
-                        thread_id=thread_id, text=prompt, attachments=[]
-                    ),
-                    timeout=30,
-                )
-                await db.refresh(shadow, with_for_update=True)
-                if shadow.status != workspace.ChatStatus.QUEUED:
-                    return
-                shadow.active_turn_id = response["turn"]["id"]
-                await workspace.set_status(db, shadow, workspace.ChatStatus.RUNNING)
-                await db.commit()
-            except (BouncerError, KeyError, TimeoutError) as error:
-                notification = await self._fail_shadow(
-                    db, shadow.id, str(error) or "Shadow startup timed out"
-                )
-                await db.commit()
-                if notification:
-                    self.hub.publish(
-                        {
-                            "kind": "notification_created",
-                            "notification_id": str(notification.id),
-                            "chat_id": str(source.id),
-                        }
+            body = completed.content
+            if turn.get("status") == "completed":
+                answer = await db.scalar(
+                    sa.select(ChatMessageModel.content)
+                    .where(
+                        ChatMessageModel.chat_id == source.id,
+                        ChatMessageModel.kind == workspace.MessageKind.ASSISTANT,
+                        ChatMessageModel.data["turn_id"].as_string() == turn_id,
+                        sa.func.coalesce(
+                            ChatMessageModel.data["streaming"].as_boolean(), False
+                        ).is_(False),
+                        sa.func.length(sa.func.trim(ChatMessageModel.content)) > 0,
                     )
+                    .order_by(
+                        ChatMessageModel.created_at.desc(), ChatMessageModel.id.desc()
+                    )
+                    .limit(1)
+                )
+                body = answer.strip() if answer else body
+            words = body.split()
+            if len(words) > 40:
+                body = " ".join([*words[:15], "…", *words[-15:]])
+            notification = await workspace.create_notification(
+                db, chat=source, body=body
+            )
+            # Commit the notification and deduplication marker together while
+            # holding the chat lock, including during multi-worker repair/replay.
+            completed.data = {**completed.data, "notification_id": str(notification.id)}
+            await db.commit()
+            self.hub.publish(
+                {
+                    "kind": "notification_created",
+                    "notification_id": str(notification.id),
+                    "chat_id": str(source.id),
+                }
+            )

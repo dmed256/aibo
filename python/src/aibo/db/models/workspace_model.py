@@ -108,6 +108,7 @@ class ChatModel(TimestampMixin, BaseDBModel):
     pinned_at: orm.Mapped[dt.datetime | None] = orm.mapped_column(
         sa.DateTime(timezone=True)
     )
+    pin_position: orm.Mapped[int | None] = orm.mapped_column()
     archived_at: orm.Mapped[dt.datetime | None] = orm.mapped_column(
         sa.DateTime(timezone=True)
     )
@@ -120,7 +121,8 @@ class ChatModel(TimestampMixin, BaseDBModel):
     messages: orm.Mapped[list[ChatMessageModel]] = orm.relationship(
         back_populates="chat",
         cascade="all, delete-orphan",
-        lazy="selectin",
+        # Transcript reads must opt in; metadata queries must never hydrate history.
+        lazy="raise",
         order_by="ChatMessageModel.created_at",
     )
 

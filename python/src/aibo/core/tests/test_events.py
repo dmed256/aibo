@@ -1,13 +1,134 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aibo.core import workspace
+from aibo.db.models import ChatModel, NotificationModel
 from aibo.server.events import BouncerEvents, EventHub
 from aibo.server.schemas import Chat
+
+
+@pytest.mark.parametrize(
+    ("status", "answer", "expected"),
+    [
+        ("completed", "Last answer\nSecond line", "Last answer\nSecond line"),
+        ("completed", "é" * 600, "é" * 600),
+        ("completed", "\t".join(map(str, range(40))), "\t".join(map(str, range(40)))),
+        (
+            "completed",
+            "\n".join(map(str, range(41))),
+            " ".join([*map(str, range(15)), "…", *map(str, range(26, 41))]),
+        ),
+        ("completed", "", "Codex turn completed"),
+        ("failed", "Partial answer", "The turn could not continue: Failed."),
+        ("interrupted", "Partial answer", "Codex turn interrupted"),
+    ],
+)
+async def test_notification_excerpt(
+    db: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    answer: str,
+    expected: str,
+) -> None:
+    chat = await workspace.create_chat(db, kind=workspace.ChatKind.MANAGER)
+    bouncer = BouncerEvents("http://unused", EventHub())
+
+    @asynccontextmanager
+    async def session() -> AsyncIterator[AsyncSession]:
+        yield db
+
+    monkeypatch.setattr("aibo.server.events.get_session", session)
+    try:
+        for turn_id, content, streaming in [
+            ("older", "Don't reuse another turn's answer", False),
+            ("turn", answer, False),
+            ("turn", "Don't use an unfinished stream", True),
+        ]:
+            await workspace.append_message(
+                db,
+                chat,
+                kind=workspace.MessageKind.ASSISTANT,
+                content=content,
+                data={"turn_id": turn_id, "streaming": streaming},
+            )
+        turn = {"id": "turn", "status": status, "error": {"message": "Failed"}}
+        await bouncer._apply(db, chat, "turn/completed", {"turn": turn})
+        await db.commit()
+        await bouncer._notify_completion(chat.id, turn)
+        notification = (await db.scalars(sa.select(NotificationModel))).one()
+        assert notification.body == expected
+        assert notification.source_chat_id is None
+        notification.read_at = workspace.now_utc()
+        await db.commit()
+        await bouncer._notify_completion(chat.id, turn)
+        await bouncer._repair_notifications()
+        assert (await db.scalars(sa.select(NotificationModel))).one().read_at
+        assert await db.scalar(sa.select(sa.func.count()).select_from(ChatModel)) == 1
+    finally:
+        await bouncer.client.close()
+
+
+async def test_rate_limit_notification(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat = await workspace.create_chat(db, kind=workspace.ChatKind.BOT)
+    chat.codex_thread_id = "limited-thread"
+    await db.commit()
+    bouncer = BouncerEvents("http://unused", EventHub())
+    start_thread = AsyncMock(side_effect=AssertionError("No model call for a 429"))
+    start_turn = AsyncMock(side_effect=AssertionError("No automatic turn replay"))
+
+    @asynccontextmanager
+    async def session() -> AsyncIterator[AsyncSession]:
+        yield db
+
+    monkeypatch.setattr("aibo.server.events.get_session", session)
+    monkeypatch.setattr(bouncer.client, "start_thread", start_thread)
+    monkeypatch.setattr(bouncer.client, "start_turn", start_turn)
+    event = {
+        "method": "turn/completed",
+        "params": {
+            "threadId": chat.codex_thread_id,
+            "turn": {
+                "id": "limited-turn",
+                "status": "failed",
+                "error": {
+                    "message": "exceeded retry limit, last status: 429 Too Many Requests",
+                    "codexErrorInfo": {
+                        "responseTooManyFailedAttempts": {"httpStatusCode": 429}
+                    },
+                },
+            },
+        },
+    }
+    try:
+        async with bouncer.hub.subscribe() as events:
+            await bouncer._persist(event)
+            assert events.get_nowait()["kind"] == "notification_created"
+            await bouncer._persist(event)
+            await bouncer._repair_notifications()
+            assert events.empty()
+        notifications = list((await db.scalars(sa.select(NotificationModel))).all())
+        assert len(notifications) == 1
+        assert "HTTP 429" in notifications[0].body
+        assert "Wait before sending again" in notifications[0].body
+        assert notifications[0].chat_id == chat.id
+        assert notifications[0].source_chat_id is None
+        assert await db.scalar(sa.select(sa.func.count()).select_from(ChatModel)) == 1
+        assert chat.status == workspace.ChatStatus.ERROR
+        assert "Aibo has not automatically retried" in (
+            Chat.from_model(chat).notice or ""
+        )
+        start_thread.assert_not_called()
+        start_turn.assert_not_called()
+    finally:
+        await bouncer.client.close()
 
 
 async def test_failed_turn_notice(db: AsyncSession) -> None:
@@ -252,14 +373,14 @@ async def test_reconnect_replays_items(
     async def test_session() -> AsyncIterator[AsyncSession]:
         yield db
 
-    async def ignore_shadow(_chat_id: object, _turn: object) -> None:
+    async def ignore_notification(_chat_id: object, _turn: object) -> None:
         return None
 
     import aibo.server.events as events_module
 
     monkeypatch.setattr(events_module, "get_session", test_session)
     monkeypatch.setattr(bouncer, "client", cast(Any, ReplayBouncer()))
-    monkeypatch.setattr(bouncer, "_launch_shadow", ignore_shadow)
+    monkeypatch.setattr(bouncer, "_notify_completion", ignore_notification)
     async with hub.subscribe() as events:
         await bouncer._reconcile()
         emitted = [events.get_nowait() for _ in range(2 if finished else 0)]

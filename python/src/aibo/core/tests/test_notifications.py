@@ -1,5 +1,8 @@
+import datetime as dt
 from collections.abc import AsyncIterator
+from typing import Any
 
+import sqlalchemy as sa
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -7,9 +10,100 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from aibo.core import workspace
 from aibo.core.tests.fakes import FakeBouncer
 from aibo.db.client import get_db
+from aibo.db.models import ChatMessageModel
 from aibo.server.dependencies import get_bouncer
 from aibo.server.events import BouncerEvents, EventHub
 from aibo.server.routes.workspace_routes import router
+
+
+async def test_summary_reads_skip_transcripts(db: AsyncSession) -> None:
+    chat = await workspace.create_chat(db, kind=workspace.ChatKind.BOT)
+    chat.pinned_at = workspace.now_utc()
+    await workspace.set_status(db, chat, workspace.ChatStatus.RUNNING)
+    final = await workspace.append_message(
+        db,
+        chat,
+        kind=workspace.MessageKind.ASSISTANT,
+        content="Done",
+        data={"item": {"phase": "final_answer"}},
+    )
+    await workspace.append_message(
+        db,
+        chat,
+        kind=workspace.MessageKind.EVENT,
+        content="tool payload",
+        data={"item": {"output": "must not be fetched"}},
+    )
+    await workspace.append_message(
+        db,
+        chat,
+        kind=workspace.MessageKind.ASSISTANT,
+        content="partial",
+        data={"streaming": True},
+    )
+    notification = await workspace.create_notification(db, chat=chat, body="Done")
+    chat_id, bot_number, notification_id = chat.id, chat.bot_number, notification.id
+    expected = (final.created_at + dt.timedelta(seconds=1)).isoformat()
+    final.data = {"completed_at": expected, "item": {"phase": "final_answer"}}
+    await db.commit()
+    app = FastAPI()
+    app.include_router(router)
+    app.state.event_hub = EventHub()
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_bouncer] = FakeBouncer
+
+    def no_bodies(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _params: Any,
+        _context: Any,
+        _many: bool,
+    ) -> None:
+        assert "chat_messages.content" not in statement.lower()
+
+    engine = db.get_bind()
+    sa.event.listen(engine, "before_cursor_execute", no_bodies)
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            for method, path, body in [
+                ("GET", "/api/chats?limit=100", None),
+                ("GET", "/api/notifications", None),
+                ("GET", f"/api/chats/by-bot/{bot_number}", None),
+                ("POST", f"/api/notifications/{notification_id}/read", None),
+                ("POST", f"/api/chats/{chat_id}/notifications/read", None),
+                (
+                    "PATCH",
+                    f"/api/chats/{chat_id}",
+                    {"title": "Renamed", "pinned": False},
+                ),
+                (
+                    "POST",
+                    f"/api/chats/{chat_id}/messages",
+                    {"kind": "event", "content": "metadata"},
+                ),
+            ]:
+                db.expunge_all()
+                response = await client.request(method, path, json=body)
+                assert response.status_code == 200
+                assert "must not be fetched" not in response.text
+                assert not any(
+                    isinstance(obj, ChatMessageModel)
+                    for obj in db.identity_map.values()
+                )
+                result = response.json()
+                if isinstance(result, list):
+                    result = result[0]
+                elif "active" in result and isinstance(result["active"], list):
+                    result = result["active"][0]
+                elif "chat" in result:
+                    result = result["chat"]
+                if "last_active_at" in result:
+                    assert result["last_active_at"].replace("Z", "+00:00") == expected
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", no_bodies)
 
 
 async def test_pin_order_and_notification_independence(db: AsyncSession) -> None:
@@ -21,6 +115,7 @@ async def test_pin_order_and_notification_independence(db: AsyncSession) -> None
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
     ) as client:
+
         async def pin_ids() -> list[str]:
             sidebar = (await client.get("/api/notifications")).json()
             return [chat["id"] for chat in sidebar["pinned"]]
@@ -46,8 +141,25 @@ async def test_pin_order_and_notification_independence(db: AsyncSession) -> None
         assert [chat["id"] for chat in sidebar["pinned"]] == [first, second]
         assert [chat["id"] for chat in sidebar["active"]] == [second]
         assert [item["chat"]["id"] for item in sidebar["unread"]] == [first]
+        async with app.state.event_hub.subscribe() as events:
+            response = await client.post(f"/api/chats/{first}/pin/down")
+            assert [pin["id"] for pin in response.json()] == [second, first]
+            assert events.get_nowait() == {
+                "kind": "pins_reordered",
+                "pinned": response.json(),
+            }
+            db.expunge_all()
+            await client.post(f"/api/chats/{first}/pin/down")
+            assert await pin_ids() == [second, first]
+            assert events.empty()
+        await client.post(f"/api/chats/{first}/pin/up")
+        assert await pin_ids() == [first, second]
         await client.patch(f"/api/chats/{first}", json={"pinned": False})
         assert await pin_ids() == [second]
+        assert (await client.post(f"/api/chats/{first}/pin/up")).status_code == 404
+        await client.patch(f"/api/chats/{first}", json={"pinned": True})
+        assert await pin_ids() == [second, first]
+        await client.patch(f"/api/chats/{first}", json={"pinned": False})
         await client.patch(f"/api/chats/{second}", json={"archived": True})
         assert await pin_ids() == []
 
@@ -178,30 +290,27 @@ async def test_notification_order(db: AsyncSession) -> None:
         second.id,
         first.id,
     ]
-    # Active wins over a newer final answer, regardless of notification creation.
+    # Chat status, new messages, and read time must not reorder notifications.
     await workspace.set_status(db, later, workspace.ChatStatus.COMPLETED)
     sidebar = await list_notifications(db)
     assert [chat.id for chat in sidebar.active] == [earlier.id]
-    assert [item.id for item in sidebar.read] == [first.id, second.id]
+    assert [item.id for item in sidebar.read] == [second.id, first.id]
+    first.read_at += dt.timedelta(seconds=10)
+    await db.flush()
+    assert [item.id for item in (await list_notifications(db)).read] == [
+        second.id,
+        first.id,
+    ]
     first.read_at = second.read_at = None
     await db.flush()
-    assert [item.id for item in (await list_notifications(db)).unread] == [
-        first.id,
-        second.id,
-    ]
-    # Once both finish, last message time wins again; status time is irrelevant.
     await workspace.set_status(db, earlier, workspace.ChatStatus.COMPLETED)
-    assert [item.id for item in (await list_notifications(db)).unread] == [
-        second.id,
-        first.id,
-    ]
     user.created_at = dt.datetime.fromisoformat(
         str(final.data["completed_at"])
     ) + dt.timedelta(seconds=1)
     await db.flush()
     assert [item.id for item in (await list_notifications(db)).unread] == [
-        first.id,
         second.id,
+        first.id,
     ]
 
 
@@ -221,7 +330,8 @@ async def test_notification_order_before_limit(db: AsyncSession) -> None:
     sidebar = await list_notifications(db)
     assert len(sidebar.read) == 49
     assert sidebar.read_count == 56
-    assert sidebar.read[0].id == first.id
+    assert first.id not in [item.id for item in sidebar.read]
+    assert all(item.chat.id == finished.id for item in sidebar.read)
 
 
 async def test_sidebar_read_budget(db: AsyncSession) -> None:

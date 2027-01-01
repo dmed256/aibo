@@ -1,3 +1,4 @@
+from typing import Literal
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -8,6 +9,7 @@ from sqlalchemy.orm import raiseload, selectinload
 from aibo.bouncer.client import BouncerClient, BouncerError
 from aibo.common.time import now_utc
 from aibo.core import workspace
+from aibo.core.settings import default_models, get_models
 from aibo.db.client import get_db
 from aibo.db.models import ChatModel, NotificationModel
 from aibo.server import schemas
@@ -28,7 +30,9 @@ async def create_notification(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> schemas.Notification:
-    chat = await workspace.get_chat(db, body.chat_id, include_shadow=True)
+    chat = await workspace.get_chat(
+        db, body.chat_id, include_shadow=True, include_messages=False
+    )
     if not chat:
         raise not_found("chat")
     try:
@@ -57,6 +61,7 @@ async def get_sidebar(
     bouncer: BouncerClient = Depends(get_bouncer),
 ) -> schemas.Sidebar:
     sidebar = await list_notifications(db)
+    sidebar.default_models = default_models(await get_models(db))
     try:
         sidebar.account_usage = account_usage(await bouncer.rate_limits())
     except BouncerError:
@@ -70,6 +75,7 @@ async def list_notifications(db: AsyncSession = Depends(get_db)) -> schemas.Side
         (
             await db.scalars(
                 sa.select(ChatModel)
+                .options(*workspace.summary_options(db))
                 .where(
                     ChatModel.kind != workspace.ChatKind.SHADOW,
                     ChatModel.status.in_(
@@ -83,10 +89,11 @@ async def list_notifications(db: AsyncSession = Depends(get_db)) -> schemas.Side
     base = (
         sa.select(NotificationModel)
         .join(NotificationModel.chat)
-        .options(selectinload(NotificationModel.chat))
+        .options(
+            selectinload(NotificationModel.chat).options(*workspace.summary_options(db))
+        )
         .where(ChatModel.kind != workspace.ChatKind.SHADOW)
         .order_by(
-            *workspace.chat_order(db),
             NotificationModel.created_at.desc(),
             NotificationModel.id.desc(),
         )
@@ -112,16 +119,7 @@ async def list_notifications(db: AsyncSession = Depends(get_db)) -> schemas.Side
             NotificationModel.read_at.is_not(None),
         )
     )
-    pinned = await db.scalars(
-        sa.select(ChatModel)
-        .options(raiseload(ChatModel.messages))
-        .where(
-            ChatModel.kind != workspace.ChatKind.SHADOW,
-            ChatModel.pinned_at.is_not(None),
-            ChatModel.archived_at.is_(None),
-        )
-        .order_by(ChatModel.pinned_at, ChatModel.id)
-    )
+    pinned = await pinned_chats(db)
     return schemas.Sidebar(
         pinned=[schemas.ChatRow.from_model(chat) for chat in pinned],
         active=[schemas.ChatSummary.from_model(chat) for chat in active],
@@ -131,13 +129,62 @@ async def list_notifications(db: AsyncSession = Depends(get_db)) -> schemas.Side
     )
 
 
+async def pinned_chats(db: AsyncSession, *, lock: bool = False) -> list[ChatModel]:
+    # Lock in stable UUID order, then sort the values read after any lock wait.
+    query = (
+        sa.select(ChatModel)
+        .options(raiseload(ChatModel.messages))
+        .where(
+            ChatModel.kind != workspace.ChatKind.SHADOW,
+            ChatModel.pinned_at.is_not(None),
+            ChatModel.archived_at.is_(None),
+        )
+        .order_by(ChatModel.id)
+    )
+    rows = await db.scalars(query.with_for_update() if lock else query)
+    # Existing and newly appended pins without a position keep pin-time order.
+    return sorted(
+        rows, key=lambda c: (c.pin_position is None, c.pin_position, c.pinned_at)
+    )
+
+
+@router.post("/chats/{chat_id}/pin/{direction}")
+async def move_pin(
+    chat_id: UUID,
+    direction: Literal["up", "down"],
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> list[schemas.ChatRow]:
+    pins = await pinned_chats(db, lock=True)
+    index = next((i for i, chat in enumerate(pins) if chat.id == chat_id), None)
+    if index is None:
+        raise not_found("pinned chat")
+    neighbor = index + (-1 if direction == "up" else 1)
+    if not 0 <= neighbor < len(pins):
+        return [schemas.ChatRow.from_model(chat) for chat in pins]
+    pins[index], pins[neighbor] = pins[neighbor], pins[index]
+    for position, chat in enumerate(pins):
+        chat.pin_position = position
+    rows = [schemas.ChatRow.from_model(chat) for chat in pins]
+    await db.commit()
+    publish(
+        request,
+        {"kind": "pins_reordered", "pinned": [r.model_dump(mode="json") for r in rows]},
+    )
+    return rows
+
+
 @router.post("/chats/{chat_id}/notifications/read")
 async def read_chat_notifications(
     chat_id: UUID,
     request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, int]:
-    if not await workspace.get_chat(db, chat_id):
+    if not await db.scalar(
+        sa.select(ChatModel.id).where(
+            ChatModel.id == chat_id, ChatModel.kind != workspace.ChatKind.SHADOW
+        )
+    ):
         raise not_found("chat")
     ids = (
         await db.scalars(
@@ -167,7 +214,9 @@ async def read_notification(
     notification = await db.scalar(
         sa.select(NotificationModel)
         .join(NotificationModel.chat)
-        .options(selectinload(NotificationModel.chat))
+        .options(
+            selectinload(NotificationModel.chat).options(*workspace.summary_options(db))
+        )
         .where(
             NotificationModel.id == notification_id,
             ChatModel.kind != workspace.ChatKind.SHADOW,

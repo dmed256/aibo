@@ -80,7 +80,7 @@ async def test_one_notification_per_goal(
                 .select_from(ChatModel)
                 .where(ChatModel.kind == "shadow")
             )
-            == 1
+            == 0
         )
     finally:
         await events.client.close()

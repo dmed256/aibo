@@ -132,7 +132,7 @@ async def test_notifications_reach_both_workers(
             await bouncer.client.close()
 
 
-async def test_shadow_repair(
+async def test_notification_repair(
     notification_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     factory = async_sessionmaker(notification_engine, expire_on_commit=False)
@@ -162,7 +162,7 @@ async def test_shadow_repair(
                 {"turn": {"id": "lost", "status": "completed"}},
             )
             await db.commit()
-        # Simulate death after completion commit but before shadow creation.
+        # Simulate death after completion commit but before notification creation.
         await asyncio.gather(*(bouncer._repair_notifications() for bouncer in bouncers))
         async with factory() as db:
             shadows = list(
@@ -183,7 +183,8 @@ async def test_shadow_repair(
                     )
                 ).all()
             )
-            assert len(shadows) == len(notes) == 1
+            assert not shadows
+            assert len(notes) == 1
             assert notes[0].body == "The sidebar now retains its position."
             abandoned = await workspace.create_chat(
                 db, kind=workspace.ChatKind.SHADOW, user_message="Summarize"
@@ -383,116 +384,6 @@ async def test_listener_gap(
         await bouncer.client.close()
 
 
-@pytest.mark.parametrize("stage", ["thread", "turn", "running"])
-async def test_late_shadow_start(
-    notification_engine: AsyncEngine,
-    monkeypatch: pytest.MonkeyPatch,
-    stage: str,
-    tmp_path: Path,
-) -> None:
-    from aibo.bouncer.client import BouncerError
-    from aibo.db.models import LocationModel
-
-    factory = async_sessionmaker(notification_engine, expire_on_commit=False)
-    bouncer = BouncerEvents("http://unused", EventHub())
-    waiting, release = asyncio.Event(), asyncio.Event()
-    turns = 0
-
-    @asynccontextmanager
-    async def session() -> AsyncIterator[AsyncSession]:
-        async with factory() as db:
-            yield db
-
-    async def start_thread(**_kwargs: object) -> dict[str, Any]:
-        if stage == "thread":
-            waiting.set()
-            await release.wait()
-        return {"thread": {"id": "late-thread"}}
-
-    async def start_turn(**_kwargs: object) -> dict[str, Any]:
-        nonlocal turns
-        turns += 1
-        if stage == "running":
-            async with factory() as db:
-                shadow = await db.scalar(
-                    sa.select(ChatModel).where(
-                        ChatModel.shadow_for_turn_id == "source-turn"
-                    )
-                )
-                assert shadow
-                shadow.active_turn_id = "live-turn"
-                await workspace.set_status(db, shadow, workspace.ChatStatus.RUNNING)
-                await db.commit()
-        waiting.set()
-        await release.wait()
-        if stage == "running":
-            raise BouncerError("Acknowledgement lost after the turn started")
-        return {"turn": {"id": "late-turn"}}
-
-    monkeypatch.setattr("aibo.server.events.get_session", session)
-    monkeypatch.setattr(bouncer.client, "start_thread", start_thread)
-    monkeypatch.setattr(bouncer.client, "start_turn", start_turn)
-    try:
-        async with factory() as db:
-            location = LocationModel(name="test", path=str(tmp_path))
-            db.add(location)
-            await db.flush()
-            source = await workspace.create_chat(
-                db, kind=workspace.ChatKind.BOT, location_id=location.id
-            )
-            source_id = source.id
-            await bouncer._apply(
-                db,
-                source,
-                "turn/completed",
-                {"turn": {"id": "source-turn", "status": "completed"}},
-            )
-            await db.commit()
-        pending = asyncio.create_task(
-            bouncer._launch_shadow(
-                source_id, {"id": "source-turn", "status": "completed"}
-            )
-        )
-        try:
-            await asyncio.wait_for(waiting.wait(), 2)
-            async with factory() as db:
-                shadow = await db.scalar(
-                    sa.select(ChatModel).where(
-                        ChatModel.shadow_for_turn_id == "source-turn"
-                    )
-                )
-                assert shadow
-                shadow.last_status_change_at = workspace.now_utc() - dt.timedelta(
-                    minutes=3
-                )
-                await db.commit()
-            await bouncer._repair_notifications()
-        finally:
-            release.set()
-            await pending
-        async with factory() as db:
-            shadow = await db.scalar(
-                sa.select(ChatModel).where(
-                    ChatModel.shadow_for_turn_id == "source-turn"
-                )
-            )
-            assert shadow
-            assert shadow.status == (
-                workspace.ChatStatus.RUNNING
-                if stage == "running"
-                else workspace.ChatStatus.ERROR
-            )
-            assert shadow.active_turn_id == (
-                "live-turn" if stage == "running" else None
-            )
-            assert await db.scalar(
-                sa.select(sa.func.count()).select_from(NotificationModel)
-            ) == (0 if stage == "running" else 1)
-        assert turns == (0 if stage == "thread" else 1)
-    finally:
-        await bouncer.client.close()
-
-
 @pytest.mark.skipif(
     not os.environ.get("AIBO_POSTGRES_TEST_URL"),
     reason="AIBO_POSTGRES_TEST_URL is not set",
@@ -639,8 +530,7 @@ async def test_workers_share_complete_message(
                     )
                 ).all()
             )
-            assert len(shadows) == 1
-            # No location means notification fallback, without contacting Codex.
+            assert not shadows
             notifications = list(
                 (
                     await db.scalars(
@@ -651,30 +541,8 @@ async def test_workers_share_complete_message(
                 ).all()
             )
             assert len(notifications) == 1
-            shadows[0].codex_thread_id = "shadow-thread"
-            await db.commit()
-            notification_id = notifications[0].id
-        shadow_done = {
-            "method": "turn/completed",
-            "params": {
-                "threadId": "shadow-thread",
-                "turn": {"id": "shadow-turn", "status": "completed"},
-            },
-        }
-        outcomes = await asyncio.gather(
-            *(bouncer._persist(shadow_done) for bouncer in bouncers)
-        )
-        assert (
-            outcomes
-            == [
-                {
-                    "kind": "notification_created",
-                    "notification_id": str(notification_id),
-                    "chat_id": str(chat_id),
-                }
-            ]
-            * 2
-        )
+            assert notifications[0].body == "Final"
+            assert notifications[0].source_chat_id is None
     finally:
         for bouncer in bouncers:
             await bouncer.client.close()
@@ -682,6 +550,14 @@ async def test_workers_share_complete_message(
         async with admin_engine.begin() as connection:
             await connection.execute(sa.text(f"DROP SCHEMA {schema} CASCADE"))
         await admin_engine.dispose()
+
+
+async def test_summary_projection(notification_engine: AsyncEngine) -> None:
+    from aibo.core.tests.test_notifications import test_summary_reads_skip_transcripts
+
+    factory = async_sessionmaker(notification_engine, expire_on_commit=False)
+    async with factory() as db:
+        await test_summary_reads_skip_transcripts(db)
 
 
 async def test_history_projection(notification_engine: AsyncEngine) -> None:

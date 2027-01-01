@@ -146,6 +146,7 @@ async def update_chat(
         )
     if chat.archived_at is not None or body.pinned is False:
         chat.pinned_at = None
+        chat.pin_position = None
     elif body.pinned and chat.pinned_at is None:
         chat.pinned_at = now_utc()
     title_event = {
