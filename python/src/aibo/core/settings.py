@@ -1,14 +1,41 @@
+import tomllib
+from functools import lru_cache
+from pathlib import Path
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aibo.common.constants import Env
 from aibo.db.models.workspace_model import ModelSettingsModel
+
+
+class LocalModelDefaults(BaseModel):
+    title_model: str | None = Field(default=None, max_length=200)
+    service_tiers: dict[str, str] = Field(default_factory=dict)
+
+
+@lru_cache(maxsize=1)
+def _local_defaults(directory: str) -> LocalModelDefaults:
+    """Keep installation-specific model IDs out of the distributed defaults."""
+    try:
+        with (Path(directory) / "model-defaults.toml").open("rb") as config:
+            return LocalModelDefaults(**tomllib.load(config))
+    except FileNotFoundError:
+        return LocalModelDefaults()
+
+
+def default_service_tier(model: str) -> str | None:
+    tiers = _local_defaults(Env.get().CACHE_DIR).service_tiers
+    return next(
+        (tier for suffix, tier in tiers.items() if model.endswith(suffix)), None
+    )
 
 
 class ModelSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     manager_model: str | None = Field(default=None, max_length=200)
     bot_model: str | None = Field(default=None, max_length=200)
-    title_model: str | None = Field(default="gpt-5.6-luna", max_length=200)
+    title_model: str | None = Field(default=None, max_length=200)
 
     manager_model_reasoning_effort: str | None = Field(default=None, max_length=200)
     bot_model_reasoning_effort: str | None = Field(default=None, max_length=200)
@@ -29,7 +56,9 @@ class ModelSettings(BaseModel):
 
 async def get_models(db: AsyncSession) -> ModelSettings:
     row = await db.get(ModelSettingsModel, 1)
-    return ModelSettings(**row.models) if row else ModelSettings()
+    if row:
+        return ModelSettings(**row.models)
+    return ModelSettings(title_model=_local_defaults(Env.get().CACHE_DIR).title_model)
 
 
 async def save_models(db: AsyncSession, models: ModelSettings) -> None:

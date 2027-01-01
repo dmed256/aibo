@@ -8,7 +8,7 @@ const models = {
   manager_model_reasoning_effort: null,
   bot_model: "saved-model",
   bot_model_reasoning_effort: "legacy-effort",
-  title_model: "gpt-5.6-luna",
+  title_model: "title-model",
   title_model_reasoning_effort: "low",
 };
 
@@ -26,7 +26,7 @@ test("model rows retain null and unavailable saved choices", () => {
     for (const value of [
       "saved-model",
       "legacy-effort",
-      "gpt-5.6-luna",
+      "title-model",
       "low",
     ]) {
       expect(html).toContain(`>${value}</span>`);

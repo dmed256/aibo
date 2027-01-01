@@ -2,7 +2,7 @@
 name = "aibo-server"
 version = "0.2.0"
 authors = [
-  { name="David Medina", email="dmed256@gmail.com" }
+  { name="dmed256" }
 ]
 readme = "README.md"
 license = { file = "LICENSE" }

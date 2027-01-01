@@ -4,7 +4,7 @@
 (ert-deftest aibo-customization:models ()
   (dolist (map (list aibo:chat-mode-map aibo:input-mode-map))
     (should (eq (lookup-key map (kbd "C-c p c")) #'aibo:customization)))
-  (let ((settings (aibo-test:hash "manager_model" nil "bot_model" nil "title_model" "gpt-5.6-luna"
+  (let ((settings (aibo-test:hash "manager_model" nil "bot_model" nil "title_model" "title-model"
                                   "title_model_reasoning_effort" "low"))
         (aibo:page nil) sent)
     (with-temp-buffer
@@ -31,7 +31,7 @@
         (should (string-match-p "Title generation · model" (buffer-string)))
         (should (string-match-p "Title generation · reasoning effort" (buffer-string)))
         (goto-char (point-min))
-        (search-forward "gpt-5.6-luna")
+        (search-forward "title-model")
         (push-button (1- (point)))
         (should sent)
         (should-not (gethash "title_model" sent))

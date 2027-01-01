@@ -47,12 +47,13 @@ async def test_settings_and_submit(db: AsyncSession, tmp_path: Path, kind: str) 
             assert models == {
                 "manager_model": None,
                 "bot_model": None,
-                "title_model": "gpt-5.6-luna",
+                "title_model": None,
                 "manager_model_reasoning_effort": None,
                 "bot_model_reasoning_effort": None,
                 "title_model_reasoning_effort": "low",
             }
             models.update(
+                title_model="title-model",
                 manager_model="chosen-manager",
                 bot_model="chosen-bot",
                 manager_model_reasoning_effort="high",
@@ -96,7 +97,7 @@ async def test_settings_and_submit(db: AsyncSession, tmp_path: Path, kind: str) 
                 == models[f"{kind}_model_reasoning_effort"]
             )
             bouncer.generate_title.assert_awaited_once_with(
-                "Fix the sidebar", "gpt-5.6-luna", "low"
+                "Fix the sidebar", "title-model", "low"
             )
             await client.put(
                 "/api/settings/models",

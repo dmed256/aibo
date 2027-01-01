@@ -99,7 +99,7 @@ async def test_title_uses_final_event(monkeypatch: pytest.MonkeyPatch) -> None:
     async def call(method: str, params: dict[str, Any], **_: Any) -> dict[str, Any]:
         if method == "thread/start":
             assert params["ephemeral"] is True
-            assert params["model"] == "gpt-5.6-luna"
+            assert params["model"] == "title-model"
             assert params["config"] == {"model_reasoning_effort": "low"}
             return {"thread": {"id": "title-thread"}}
         if method == "turn/start":
@@ -150,7 +150,7 @@ async def test_title_uses_final_event(monkeypatch: pytest.MonkeyPatch) -> None:
                 "/titles",
                 json={
                     "text": "User request",
-                    "model": "gpt-5.6-luna",
+                    "model": "title-model",
                     "model_reasoning_effort": "low",
                 },
             ),
