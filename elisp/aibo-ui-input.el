@@ -3,8 +3,8 @@
 (require 'aibo-ui-base)
 (defvar aibo:chat-mode-map)
 (defvar aibo:notification-map)
-(declare-function aibo:review-approvals "aibo-ui-events")
-(declare-function aibo:open-link "aibo-ui-messages")
+(declare-function aibo:--insert-attachment "aibo-ui-messages")
+(declare-function aibo:--chat-buffer "aibo-ui-chat")
 (declare-function aibo:render-chat "aibo-ui-chat")
 (declare-function aibo:--metadata-badge "aibo-ui-chat")
 (declare-function aibo:--edge-indicator "aibo-ui-layout")
@@ -18,11 +18,6 @@
 (declare-function aibo:cowork-split-right "aibo-ui-layout")
 (declare-function linum-mode "linum")
 
-(defun aibo:--human-bytes (bytes)
-  (cond ((< bytes 1024) (format "%d B" bytes))
-        ((< bytes (* 1024 1024)) (format "%.1f KB" (/ bytes 1024.0)))
-        (t (format "%.1f MB" (/ bytes 1048576.0)))))
-
 (defun aibo:--remove-attachment (button)
   (let ((path (button-get button 'aibo-path)))
     (setq aibo:input-attachments (delete path aibo:input-attachments))
@@ -30,20 +25,11 @@
     (aibo:--echo (concat "Removed " (file-name-nondirectory path)))))
 
 (defun aibo:--insert-attachments ()
-  (when aibo:input-attachments
-    (insert (propertize "Attachments\n" 'face 'aibo:muted-face))
-    (dolist (path aibo:input-attachments)
-      (insert-text-button "[del]"
-                          'face 'aibo:link-face 'follow-link t
-                          'aibo-path path
-                          'action #'aibo:--remove-attachment)
-      (insert " ")
-      (insert-text-button (file-name-nondirectory path)
-                          'face 'aibo:link-face 'follow-link t
-                          'aibo-path path
-                          'action #'aibo:open-link)
-      (insert "  " (propertize (aibo:--human-bytes
-                                (file-attribute-size (file-attributes path))) 'face 'aibo:muted-face) "\n"))))
+  (cl-loop for path in aibo:input-attachments for index from 1 do
+           (insert-text-button "[del]" 'face 'aibo:link-face 'follow-link t
+                               'aibo-path path 'action #'aibo:--remove-attachment)
+           (insert " ")
+           (aibo:--insert-attachment index path (file-attribute-size (file-attributes path)))))
 
 (defun aibo:attach-clipboard-image ()
   (interactive)
@@ -54,7 +40,7 @@
           (if (and (eq 0 (aibo:--save-clipboard-image path))
                    (> (file-attribute-size (file-attributes path)) 0))
               (progn
-                (push path aibo:input-attachments)
+                (setq aibo:input-attachments (append aibo:input-attachments (list path)))
                 (aibo:render-input))
             (aibo:--echo "Clipboard does not contain a supported image" t))
         (unless (member path aibo:input-attachments)
@@ -202,10 +188,11 @@
                        (if bot 'aibo:bot-shortcut-face 'aibo:manager-shortcut-face))
                      (if selected (aibo:--badge-face chat)
                        (if bot 'aibo:purple-bar-face 'aibo:orange-bar-face))))
-         (circle (if (or (aibo:--active-p chat)
+         (circle (if (or (aibo:--get chat "pending_approval_ids") (aibo:--active-p chat)
                          (member (aibo:--get chat "status")
                                  '("interrupted" "cancelled" "error" "blocked")))
-                     (concat (if (and (aibo:--active-p chat) (not selected))
+                     (concat (if (and (aibo:--active-p chat) (not selected)
+                                      (not (aibo:--get chat "pending_approval_ids")))
                                  (propertize "●" 'face 'aibo:inactive-green-face)
                                (aibo:--status-circle chat)) " ") ""))
          (text (concat " " (truncate-string-to-width
@@ -235,6 +222,9 @@
           (aibo:render-input)
         (aibo:--resize-input)))))
 
+(defvar-local aibo:input-scroll-row 0
+  "First visible screen row of the draft, excluding the fixed controls.")
+
 (defun aibo:--resize-input (&rest _ignored)
   "Fit visual draft lines while keeping control rows visible."
   (when (and (not aibo:input-rendering) aibo:input-start
@@ -249,8 +239,12 @@
            (visible (min limit lines))
            (height (+ chrome visible))
            (row (max 0 (1- (count-screen-lines aibo:input-start (max aibo:input-start (point)) t window))))
-           (offset (max 0 (- row visible -1)))
+           ;; Keep the viewport still until point crosses an edge. Clamp
+           ;; to the last full page if the draft shrinks or the window grows.
+           (offset (min row (- lines visible)
+                        (max aibo:input-scroll-row (1+ (- row visible)))))
            (window-min-height 1))
+      (setq aibo:input-scroll-row offset)
       (unless aibo:input-viewport
         (setq aibo:input-viewport (list (make-overlay aibo:input-start aibo:input-start)
                                         (make-overlay (point-max) (point-max))))
@@ -266,15 +260,33 @@
           (window-resize window (- height (window-total-height window)))
         (error nil))
       (set-window-start window (point-min) t)
-      (aibo:--edge-indicator 0 window
-                             (and (> offset 0) (overlay-end (car aibo:input-viewport)))
-                             "↑" 'aibo:muted-face 1))))
+      ;; Never pad the cursor's row or replace a character in a wrapped
+      ;; line: either can change where vertical motion lands.
+      (let ((top (overlay-end (car aibo:input-viewport))))
+        (aibo:--edge-indicator
+         0 window (and (> offset 0) (> row offset)
+                       (save-excursion
+                         (goto-char top)
+                         (when (< (- (line-end-position) top) (- (window-body-width window) 2))
+                           top)))
+         "↑" 'aibo:muted-face 1)))))
+
+(defvar-local aibo:input-goal-column nil
+  "Visual column to retain across consecutive vertical movements.")
 
 (defun aibo:input-next-line (count)
   (interactive "p")
-  (let ((buffer-invisibility-spec nil)) (line-move count t))
-  (aibo:--keep-point-in-input)
-  (aibo:--resize-input))
+  ;; Measure before revealing the hidden rows. Otherwise point may be
+  ;; outside the window and Emacs will move it to the first column.
+  (unless (memq last-command '(aibo:input-next-line aibo:input-previous-line))
+    (setq aibo:input-goal-column
+          (when-let ((x (car (posn-x-y (posn-at-point)))))
+            (/ (float x) (frame-char-width)))))
+  (let ((buffer-invisibility-spec nil))
+    (if (and line-move-visual (not goal-column) aibo:input-goal-column)
+        (vertical-motion (cons aibo:input-goal-column count))
+      (line-move count t)))
+  (aibo:--keep-point-in-input))
 
 (defun aibo:input-previous-line (count)
   (interactive "p")
@@ -295,23 +307,24 @@
                                         'aibo:account-label-face 'aibo:account-value-face)
                  'help-echo "Earned resets remaining"))))
 
+(defun aibo:--target-model (target)
+  "Resolve a selected preset, saved chat preference or server role default."
+  (or (car (nth (aibo:--model-index (aibo:--get target "id")) (aibo:--model-combos)))
+      (aibo:--get target "model_override")
+      (aibo:--get (aibo:--get aibo:sidebar "default_models")
+                  (or (aibo:--get target "kind") "manager"))))
+
 (defun aibo:--input-status-row (width)
   "Keep the target on the left and account badges at the right of WIDTH cells."
-  (let* ((model-index (aibo:--model-index (aibo:--get aibo:input-target "id")))
-         (model (when-let ((combo (nth model-index aibo:model-combos)))
+  (let* ((model (when-let ((name (aibo:--target-model aibo:input-target)))
                   (propertize
-                   (aibo:--metadata-badge "model" (car combo)
+                   (aibo:--metadata-badge "model" name
                                           'aibo:account-label-face 'aibo:account-value-face)
                    'keymap (aibo:--click-map #'aibo:model-select) 'mouse-face 'highlight)))
-         (badges (if aibo:approvals
-                     (propertize (format "C-c p a  Review %d pending (%s)"
-                                         (length aibo:approvals) (aibo:--get (car aibo:approvals) "label"))
-                                 'face 'aibo:orange-face
-                                 'keymap (aibo:--click-map #'aibo:review-approvals) 'mouse-face 'highlight)
-                   (let ((usage (aibo:--account-usage-badges aibo:sidebar)))
-                     (if (and model (< (+ (string-width model) (string-width usage) 8) width))
-                         (concat model " " usage)
-                       usage))))
+         (usage (aibo:--account-usage-badges aibo:sidebar))
+         (badges (if (and model (< (+ (string-width model) (string-width usage) 8) width))
+                     (concat model " " usage)
+                   usage))
          (available (- width (string-width badges) 1))
          (target (if aibo:input-target
                      (concat " " (aibo:--badge aibo:input-target)
@@ -336,7 +349,7 @@
             (inhibit-read-only t)
             (inhibit-modification-hooks t))
         (erase-buffer)
-        (insert (propertize "\n\n\n" 'read-only t 'cursor-intangible t
+        (insert (propertize "\n\n\n" 'read-only t 'front-sticky '(read-only) 'cursor-intangible t
                             'rear-nonsticky t 'line-prefix "" 'wrap-prefix ""))
         (setq aibo:input-start (copy-marker (point)))
         (insert text)
@@ -398,7 +411,10 @@
         (delete-region aibo:input-prefix-end aibo:input-start)
         (goto-char aibo:input-prefix-end)
         (aibo:--insert-attachments)
-        (add-text-properties aibo:input-prefix-end (point) '(read-only t rear-nonsticky t))
+        ;; Protect insertion before the first button and at every boundary
+        ;; between buttons, but leave the first character of the draft writable.
+        (add-text-properties aibo:input-prefix-end (point)
+                             '(read-only t front-sticky (read-only) rear-nonsticky t))
         (add-face-text-property aibo:input-prefix-end (point) '(:inherit aibo:base-face :extend t) t)
         (let ((prefix (propertize " " 'face 'aibo:base-face)))
           (add-text-properties aibo:input-prefix-end (point) `(line-prefix ,prefix wrap-prefix ,prefix)))
@@ -415,8 +431,9 @@
   (if (button-at (point)) (push-button) (newline)))
 
 (defun aibo:--keep-point-in-input ()
+  ;; The attachment rows are navigable. Only the three control rows are not.
   (when (and aibo:input-start (< (point) aibo:input-prefix-end))
-    (goto-char aibo:input-start))
+    (goto-char aibo:input-prefix-end))
   (aibo:--resize-input))
 
 (defun aibo:focus-input (&optional new-chat)
@@ -444,17 +461,27 @@
     aibo:current-chat))
 
 (defun aibo:model-select ()
-  "Choose a model for this chat only, for the current Emacs session."
+  "Choose the model to use and save on this chat's next submission."
   (interactive)
-  (unless aibo:model-combos
-    (user-error "Configure aibo:model-combos first"))
   (when aibo:submitting
-    (user-error "Wait for the current submission"))
+    (user-error "Wait for the new chat to be created"))
+  (unless (aibo:--model-combos)
+    (message "Loading available models…")
+    (let ((models (aibo:api--get-sync "/api/settings/models/catalog" 25)))
+      (unless models (user-error "No models available from the server"))
+      (setq aibo:catalog-model-combos
+            (cons nil (mapcar (lambda (model) (list (aibo:--get model "model"))) models)))))
   (let* ((chat (if (derived-mode-p 'aibo:input-mode) aibo:input-target (aibo:--command-chat)))
          (chat-id (aibo:--get chat "id"))
-         (current (aibo:--model-index chat-id))
-         (choices (cl-loop for (model effort) in aibo:model-combos
-                           for index from 0 collect (format "%d: %s %s" index model effort)))
+         (current (or (gethash chat-id aibo:chat-models)
+                      (cl-position (aibo:--get chat "model_override") (aibo:--model-combos)
+                                   :key #'car :test #'equal)
+                      0))
+         (choices (cl-loop for (model effort) in (aibo:--model-combos)
+                           for index from 0
+                           collect (format "%d: %s" index
+                                           (if model (string-join (delq nil (list model effort)) " ")
+                                             "Server defaults"))))
          (choice (minibuffer-with-setup-hook #'minibuffer-completion-help
                    (completing-read "Model: " choices nil nil nil nil (nth current choices))))
          (index (cl-position-if (lambda (item)
@@ -464,7 +491,15 @@
     (unless index
       (user-error "Choose a listed model number"))
     (if (zerop index)
-        (remhash chat-id aibo:chat-models)
+        (progn
+          (remhash chat-id aibo:chat-models)
+          (when (and (not aibo:model-combos) (aibo:--get chat "model_override"))
+            (aibo:api-update-chat chat-id '((model . :null)
+                                            (model_reasoning_effort . :null)
+                                            (model_service_tier . :null))
+                                  (lambda (_response)
+                                    (puthash "model_override" nil chat)
+                                    (aibo:render-input)))))
       (puthash chat-id index aibo:chat-models))
     (aibo:render-input)
     (message "Chat model: %s" (nth index choices))))
@@ -556,29 +591,43 @@
   (message "%s" (propertize text 'face (if error-p 'aibo:error-message-face
                                          'aibo:echo-face))))
 
-(defun aibo:--submit-to-chat (chat text attachments)
-  (setq aibo:submitting chat)
-  (aibo:--echo (format "Sending to %s…" (aibo:--chat-label chat)))
-  (aibo:api-submit
-   (aibo:--get chat "id") text attachments
-   (lambda (response)
-     (setq aibo:submitting nil)
-     (let (cleared)
-       (with-current-buffer aibo:input-buffer
-         ;; A reply must never erase text typed while the request was in flight.
-         (when (and (equal (aibo:--get aibo:input-target "id") (aibo:--get chat "id"))
-                    (equal text (buffer-substring-no-properties aibo:input-start (point-max)))
-                    (equal attachments aibo:input-attachments))
-           (aibo:clear-input t)
-           (setq cleared t)))
-       (aibo:render-chat (aibo:--get response "chat") t)
-       (aibo:--echo (format (if cleared "Message sent to %s"
-                              "Previous message sent to %s · current draft preserved")
-                            (aibo:--chat-label chat)))))
-   (lambda (_error)
-     (setq aibo:submitting nil)
-     (aibo:--echo (format "Could not send to %s · reconnect and retry · draft preserved"
-                          (aibo:--chat-label chat)) t))))
+(defun aibo:--submit-to-chat (chat text attachments &optional retry)
+  "Send into CHAT's outbox without holding the global composer."
+  (let* ((id (aibo:--get chat "id"))
+         (request-id (or (aibo:--get (aibo:--get retry "data") "submission_id")
+                         (md5 (format "%s:%s:%s" (float-time) (random) (emacs-pid)))))
+         (data (make-hash-table :test #'equal))
+         (message (make-hash-table :test #'equal)))
+    (puthash "submission_id" request-id data)
+    (puthash "submission_state" "sending" data)
+    (puthash "attachments" attachments data)
+    (puthash "id" request-id message)
+    (puthash "kind" "user" message)
+    (puthash "content" text message)
+    (puthash "data" data message)
+    (puthash "created_at" (format-time-string "%Y-%m-%dT%H:%M:%S%z") message)
+    (puthash id (append (seq-remove (lambda (item) (equal (aibo:--get item "id") request-id))
+                                    (gethash id aibo:outbox)) (list message)) aibo:outbox)
+    (aibo:render-chat chat t)
+    (cl-labels ((failed (_error)
+                  (puthash "submission_state" "failed" data)
+                  (puthash "submission_error" "Could not confirm delivery. Check the chat before resending." data)
+                  (aibo:render-chat (if-let ((buffer (aibo:--chat-buffer chat t)))
+                                        (buffer-local-value 'aibo:buffer-chat buffer) chat) t)))
+      (condition-case error
+          (aibo:api-submit
+           id text attachments
+           (lambda (response)
+             (puthash id (delq message (gethash id aibo:outbox)) aibo:outbox)
+             (aibo:render-chat (aibo:--get response "chat") t))
+           #'failed request-id)
+        (error (failed error))))))
+
+(defun aibo:resend-message (chat message)
+  "Retry MESSAGE in its original CHAT, never through the shared composer."
+  (unless (aibo:--chat-sending-p chat)
+    (aibo:--submit-to-chat chat (aibo:--get message "content")
+                           (aibo:--get (aibo:--get message "data") "attachments") message)))
 
 (defun aibo:--command-chat ()
   "Return the conversation targeted by a chat or composer command."
@@ -636,38 +685,52 @@ With a prefix argument DISABLE, stop the goal instead."
   (aibo:focus-input t))
 
 (defun aibo:--create-manager-chat (on-created)
-  (aibo:api-create-chat
-   "manager"
-   (lambda (chat)
-     (when-let ((selected (gethash nil aibo:chat-models)))
-       (puthash (aibo:--get chat "id") selected aibo:chat-models)
-       (remhash nil aibo:chat-models))
-     (push chat aibo:chats)
-     (setq aibo:input-target chat)
-     (aibo:render-chat chat)
-     (funcall on-created chat))
-   nil nil
-   (lambda (_error)
-     (setq aibo:submitting nil)
-     (message "Aibo: could not create manager; your draft is preserved"))))
+  (let ((target aibo:input-target)
+        (current aibo:current-chat)
+        (selected (gethash nil aibo:chat-models)))
+    (aibo:api-create-chat
+     "manager"
+     (lambda (chat)
+       (when selected
+         (puthash (aibo:--get chat "id") selected aibo:chat-models)
+         (when (equal selected (gethash nil aibo:chat-models))
+           (remhash nil aibo:chat-models)))
+       (push chat aibo:chats)
+       (let ((background (or (not (eq target aibo:input-target))
+                             (not (eq current aibo:current-chat)))))
+         (when (eq target aibo:input-target) (setq aibo:input-target chat))
+         (aibo:render-chat chat background))
+       (funcall on-created chat))
+     nil nil
+     (lambda (_error)
+       (setq aibo:submitting nil)
+       (message "Aibo: could not create manager; your draft is preserved")))))
 
 (defun aibo:submit-input ()
   (interactive)
   (when aibo:dictation-process
     (user-error "Finish dictation before sending"))
-  (if aibo:submitting
-      (aibo:--echo (format "Sending to %s… · additional submit ignored"
-                           (if (hash-table-p aibo:submitting)
-                               (aibo:--chat-label aibo:submitting) "new chat")))
+  (if (or (and (not aibo:input-target) aibo:submitting)
+          (aibo:--chat-sending-p aibo:input-target))
+      (aibo:--echo "This chat is still sending · your new draft is preserved")
     (let ((text (buffer-substring-no-properties aibo:input-start (point-max)))
           (attachments (copy-sequence aibo:input-attachments)))
       (unless (and (string-blank-p text) (null attachments))
-        (setq aibo:submitting t)
         (condition-case error
             (if aibo:input-target
-                (aibo:--submit-to-chat aibo:input-target text attachments)
+                (let ((chat aibo:input-target))
+                  (aibo:clear-input t)
+                  (aibo:--submit-to-chat chat text attachments))
+              ;; No recipient exists yet: retain the draft until creation succeeds.
+              (setq aibo:submitting t)
               (aibo:--create-manager-chat
-               (lambda (chat) (aibo:--submit-to-chat chat text attachments))))
+               (lambda (chat)
+                 (setq aibo:submitting nil)
+                 (with-current-buffer aibo:input-buffer
+                   (when (and (equal text (buffer-substring-no-properties aibo:input-start (point-max)))
+                              (equal attachments aibo:input-attachments))
+                     (aibo:clear-input t)))
+                 (aibo:--submit-to-chat chat text attachments))))
           (error (setq aibo:submitting nil)
                  (signal (car error) (cdr error))))))))
 

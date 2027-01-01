@@ -2,12 +2,15 @@
 
 (require 'aibo-ui-base)
 (defvar aibo:notification-map)
+(declare-function aibo:copy-link-or-region "aibo-ui-messages")
+(declare-function aibo:--echo-link-at-point "aibo-ui-messages")
 (declare-function aibo:--expand-hidden "aibo-ui-messages")
 (declare-function aibo:--insert-messages "aibo-ui-messages")
 (declare-function aibo:homepage "aibo-ui-pages")
 (declare-function aibo:help "aibo-ui-pages")
 (declare-function aibo:render-sidebar "aibo-ui-sidebar")
 (declare-function aibo:refresh-sidebar "aibo-ui-sidebar")
+(declare-function aibo:--read-viewed-chat "aibo-ui-sidebar")
 (declare-function aibo:render-input "aibo-ui-input")
 (declare-function aibo:focus-input "aibo-ui-input")
 (declare-function aibo:--page-redisplay "aibo-ui-layout")
@@ -26,7 +29,9 @@
   "Activate the current button or row, including from its trailing space."
   (interactive)
   (let ((button (or (button-at (point)) (next-button (line-beginning-position) t))))
-    (cond ((get-text-property (point) 'aibo-hidden-group)
+    (cond ((and (get-text-property (point) 'aibo-hidden-group)
+                (not (and button (<= (button-start button) (line-end-position))
+                          (button-get button 'aibo-image-preview))))
            (let ((group (get-text-property (point) 'aibo-hidden-group)))
              (goto-char (button-start group))
              (aibo:--expand-hidden group)))
@@ -37,14 +42,21 @@
 (aibo:--define-keymap aibo:chat-mode-map
                       (let ((map (make-sparse-keymap)))
                         (set-keymap-parent map special-mode-map)
+                        ;; This is a transcript, not a special-mode command menu.
+                        ;; Keep scrolling and explicit shortcuts, not h/?/q/g/etc.
+                        (cl-loop for key from ?! to ?~ do
+                                 (define-key map (vector key) #'ignore))
                         (define-key map (kbd "RET") #'aibo:activate)
                         (define-key map [return] #'aibo:activate)
+                        (define-key map (kbd "TAB") #'forward-button)
+                        (define-key map [backtab] #'backward-button)
                         (define-key map (kbd "M-/") #'aibo:focus-input)
+                        (define-key map (kbd "M-w") #'aibo:copy-link-or-region)
                         (define-key map (kbd "M-m") #'aibo:toggle-message-format)
                         (define-key map (kbd "C-o") #'aibo:cycle-focus)
+                        (define-key map [remap kill-region] #'kill-ring-save)
                         (define-key map (kbd "C-c n") aibo:notification-map)
                         (define-key map (kbd "C-c b") #'aibo:manager-dispatch)
-                        (define-key map (kbd "C-c p h") #'aibo:help)
                         (define-key map (kbd "C-M-h") #'aibo:homepage)
                         (define-key map (kbd "C-x 0") #'aibo:cowork-delete-window)
                         (define-key map (kbd "C-x 1") #'aibo:cowork-delete-other-windows)
@@ -73,6 +85,7 @@
   (set-display-table-slot buffer-display-table 'vertical-border (make-glyph-code ?│ 'aibo:rule-face))
   (face-remap-add-relative 'default 'aibo:base-face)
   (face-remap-add-relative 'region 'aibo:selection-face)
+  (add-hook 'post-command-hook #'aibo:--echo-link-at-point nil t)
   (add-hook 'pre-redisplay-functions #'aibo:--page-redisplay nil t))
 
 (define-derived-mode aibo:sidebar-mode aibo:chat-mode "Aibo-Sidebar"
@@ -84,13 +97,13 @@
   (setq-local left-margin-width 0 right-margin-width 0)
   (add-hook 'pre-redisplay-functions #'aibo:--sidebar-redisplay nil t))
 
-(defun aibo:--chat-buffer (chat)
+(defun aibo:--chat-buffer (chat &optional existing-only)
   "Find a chat by identity, even when its title has changed."
   (or (seq-find (lambda (buffer)
                   (equal (aibo:--get (buffer-local-value 'aibo:buffer-chat buffer) "id")
                          (aibo:--get chat "id")))
                 (buffer-list))
-      (generate-new-buffer (aibo:--chat-buffer-name chat))))
+      (unless existing-only (generate-new-buffer (aibo:--chat-buffer-name chat)))))
 
 (defvar-local aibo:rendered-body nil)
 (defvar-local aibo:history-loaded-p nil)
@@ -235,9 +248,11 @@ PRESERVE-VIEW suppresses automatic following during a formatting toggle."
                 (mapcar (lambda (face)
                           (face-remap-add-relative face '(:inherit aibo:base-face :box nil :underline nil :overline nil)))
                         '(tab-line header-line))))
-        (let ((body (json-encode (list (aibo:--get chat "messages") (aibo:--get chat "notice")
-                                       (aibo:--get chat "older_before")
-                                       (aibo:--get chat "status") (aibo:--get chat "notice_message_id")))))
+        (let* ((display-chat (aibo:--outbox-chat chat))
+               (body (json-encode (list (aibo:--get display-chat "messages") (aibo:--get chat "notice")
+                                        (aibo:--get chat "older_before")
+                                        (aibo:--get chat "pending_approval_ids")
+                                        (aibo:--get chat "status") (aibo:--get chat "notice_message_id")))))
           (let ((inhibit-read-only t)
                 ;; Rebuild expanded bodies atomically, including shell fontification.
                 (inhibit-redisplay t)
@@ -250,7 +265,7 @@ PRESERVE-VIEW suppresses automatic following during a formatting toggle."
             (unless (and (not preserve-view) (equal body aibo:rendered-body))
               (aibo:--preserve-chat-view
                (erase-buffer)
-               (aibo:--insert-messages chat)
+               (aibo:--insert-messages display-chat)
                (when-let ((notice (and (not (seq-some
                                              (lambda (message)
                                                (and (equal (aibo:--get message "kind") "error")
@@ -259,7 +274,7 @@ PRESERVE-VIEW suppresses automatic following during a formatting toggle."
                                        (aibo:--get chat "notice"))))
                  (insert (propertize (concat notice "\n") 'face (if (equal (aibo:--get chat "status") "error")
                                                                     'aibo:error-message-face 'aibo:muted-face)) "\n"))
-               (unless (aibo:--get chat "messages")
+               (unless (aibo:--get display-chat "messages")
                  (insert (propertize "No messages yet. Write below to start this conversation.\n"
                                      'face 'aibo:muted-face)))))
             (dolist (window followers)
@@ -279,7 +294,8 @@ PRESERVE-VIEW suppresses automatic following during a formatting toggle."
           (switch-to-buffer buffer)))
       (aibo:render-input)
       (when aibo:sidebar (aibo:render-sidebar aibo:sidebar))
-      (aibo:--cowork-dividers))))
+      (aibo:--cowork-dividers)
+      (unless background (aibo:--read-viewed-chat)))))
 
 (defvar aibo:open-generation 0)
 
@@ -342,11 +358,7 @@ PRESERVE-VIEW suppresses automatic following during a formatting toggle."
 (defun aibo:open-chat-at-point ()
   (interactive)
   (if-let ((chat-id (get-text-property (point) 'aibo-chat-id)))
-      (progn
-        (when (and (derived-mode-p 'aibo:sidebar-mode)
-                   (not (get-text-property (point) 'aibo-pinned)))
-          (aibo:api-read-chat-notifications chat-id (lambda (_response) (aibo:refresh-sidebar))))
-        (aibo:open-chat-id chat-id))
+      (aibo:open-chat-id chat-id)
     (user-error "No chat at point")))
 
 (provide 'aibo-ui-chat)

@@ -34,15 +34,19 @@
   (global-unset-key (kbd "M-0")))
 (dolist (map (list aibo:chat-mode-map aibo:input-mode-map))
   (aibo:--bind-sidebar-keys map (kbd "C-c p") aibo:pin-keys #'aibo:open-pinned-index)
+  (define-key map (kbd "M-<up>") #'aibo:move-pin-up)
+  (define-key map (kbd "M-<down>") #'aibo:move-pin-down)
+  ;; Some terminals send a separate ESC before the unmodified arrow.
+  (define-key map (kbd "ESC <up>") #'aibo:move-pin-up)
+  (define-key map (kbd "ESC <down>") #'aibo:move-pin-down)
   (define-key map (kbd "M-0") #'aibo:new-manager-chat)
   (define-key map (kbd "C-c b") #'aibo:manager-dispatch)
-  (define-key map (kbd "C-c p a") #'aibo:review-approvals)
-  (define-key map (kbd "C-c p n") #'aibo:focus-sidebar)
-  (define-key map (kbd "C-c p l") #'aibo:locations-page)
-  (define-key map (kbd "C-c p p") #'aibo:projects-page)
-  (define-key map (kbd "C-c p c") #'aibo:customization)
-  (define-key map (kbd "C-c p s") #'aibo:search-chats)
-  (define-key map (kbd "C-c p h") #'aibo:help)
+  (define-key map (kbd "C-c l n") #'aibo:focus-sidebar)
+  (define-key map (kbd "C-c l l") #'aibo:locations-page)
+  (define-key map (kbd "C-c l p") #'aibo:projects-page)
+  (define-key map (kbd "C-c l c") #'aibo:customization)
+  (define-key map (kbd "C-c l s") #'aibo:search-chats)
+  (define-key map (kbd "C-c l h") #'aibo:help)
   (define-key map (kbd "C-M-h") #'aibo:homepage))
 
 (require 'aibo-search)
@@ -53,6 +57,8 @@
 ;; Loading new source must repair existing buffers without resetting drafts.
 (dolist (buffer (buffer-list))
   (with-current-buffer buffer
+    (when (derived-mode-p 'aibo:chat-mode)
+      (add-hook 'post-command-hook #'aibo:--echo-link-at-point nil t))
     (when (derived-mode-p 'aibo:chat-mode 'aibo:input-mode)
       (aibo:--enable-clipboard-key))))
 

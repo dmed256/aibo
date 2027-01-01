@@ -3,7 +3,7 @@
 
 (ert-deftest aibo-customization:models ()
   (dolist (map (list aibo:chat-mode-map aibo:input-mode-map))
-    (should (eq (lookup-key map (kbd "C-c p c")) #'aibo:customization)))
+    (should (eq (lookup-key map (kbd "C-c l c")) #'aibo:customization)))
   (let ((settings (aibo-test:hash "manager_model" nil "bot_model" nil "title_model" "title-model"
                                   "title_model_reasoning_effort" "low"))
         (aibo:page nil) sent)

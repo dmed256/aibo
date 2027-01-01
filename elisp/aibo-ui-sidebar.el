@@ -1,6 +1,7 @@
 ;;; aibo-ui-sidebar.el --- Notifications and read tracking -*- lexical-binding: t -*-
 
 (require 'aibo-ui-base)
+(require 'text-property-search)
 (defvar aibo:chat-row-map)
 (declare-function aibo:sidebar-mode "aibo-ui-chat")
 (declare-function aibo:render-input "aibo-ui-input")
@@ -10,6 +11,7 @@
 (declare-function aibo:--command-chat "aibo-ui-input")
 
 (defvar aibo:pinned-items nil)
+(defvar aibo:pin-moves nil "Pending sidebar moves, in keypress order.")
 (defconst aibo:pin-keys "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 (defconst aibo:notification-keys "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
@@ -48,6 +50,55 @@
   (if-let ((chat (nth index aibo:pinned-items)))
       (aibo:open-chat-id (aibo:--get chat "id"))
     (user-error "No pinned chat at that index")))
+
+(defun aibo:--update-pins (pins)
+  "Apply a pin response or broadcast without fetching conversation history."
+  (when (and aibo:sidebar (not (equal pins aibo:pinned-items)))
+    (puthash "pinned" pins aibo:sidebar)
+    (aibo:render-sidebar aibo:sidebar)))
+
+(defun aibo:--send-pin-move ()
+  ;; Serialize requests so rapid direction changes apply in keypress order.
+  (when-let ((move (car aibo:pin-moves)))
+    (aibo:api--request
+     "POST" (format "/api/chats/%s/pin/%s" (car move) (cdr move)) nil
+     (lambda (pins)
+       (pop aibo:pin-moves)
+       (aibo:--update-pins pins)
+       (aibo:--send-pin-move))
+     (lambda (_error)
+       (setq aibo:pin-moves nil)
+       (aibo:refresh-sidebar)
+       (message "Could not move pin; refreshing sidebar")))))
+
+(defun aibo:--move-pin (direction)
+  (let* ((id (cond ((derived-mode-p 'aibo:sidebar-mode)
+                    (unless (get-text-property (point) 'aibo-pinned)
+                      (user-error "Place point on a pinned chat"))
+                    (get-text-property (point) 'aibo-chat-id))
+                   ((or aibo:buffer-chat (derived-mode-p 'aibo:input-mode))
+                    (aibo:--get (aibo:--command-chat) "id"))
+                   (t (user-error "Open a pinned chat first"))))
+         (slot (cl-position id aibo:pinned-items :test #'equal
+                            :key (lambda (chat) (aibo:--get chat "id"))))
+         (up (equal direction "up")))
+    (unless slot (user-error "This chat is not pinned"))
+    ;; A move in flight can change which pin is at the edge.
+    (if (and (null aibo:pin-moves)
+             (= slot (if up 0 (1- (length aibo:pinned-items)))))
+        (message "Already at the %s of pinned chats" (if up "top" "bottom"))
+      (setq aibo:pin-moves (nconc aibo:pin-moves (list (cons id direction))))
+      (unless (cdr aibo:pin-moves) (aibo:--send-pin-move)))))
+
+(defun aibo:move-pin-up ()
+  "Move the current chat, input target or pinned sidebar row up one slot."
+  (interactive)
+  (aibo:--move-pin "up"))
+
+(defun aibo:move-pin-down ()
+  "Move the current chat, input target or pinned sidebar row down one slot."
+  (interactive)
+  (aibo:--move-pin "down"))
 
 (defun aibo:--sidebar-key (keys index)
   (if (< index (length keys)) (char-to-string (aref keys index)) " "))
@@ -98,11 +149,11 @@
 (defun aibo:--insert-compact-chat (index chat pinned)
   (let* ((start (point))
          (selected (equal (aibo:--get chat "id") (aibo:--get aibo:current-chat "id")))
+         (project (aibo:--get (aibo:--get chat "project") "name"))
          (prefix (concat (aibo:--sidebar-key (if pinned aibo:pin-keys aibo:notification-keys) index)
                          " " (if selected (propertize "▏" 'face 'aibo:orange-face) " ")
-                         (aibo:--badge chat nil t) " "))
-         (project (aibo:--get (aibo:--get chat "project") "name"))
-         (title (concat (if project (concat project " · ") "") (aibo:--chat-title chat))))
+                         (aibo:--badge chat nil t project) " "))
+         (title (aibo:--chat-title chat)))
     (insert prefix (propertize (truncate-string-to-width title
                                                          (max 1 (- aibo:sidebar-width 2 (string-width prefix))) nil nil "…")
                                'face 'aibo:muted-face) "\n")
@@ -139,6 +190,9 @@
     (unless (derived-mode-p 'aibo:sidebar-mode) (aibo:sidebar-mode))
     (setq-local header-line-format nil)
     (let* ((inhibit-read-only t)
+           (pin-at-point (and (get-text-property (point) 'aibo-pinned)
+                              (get-text-property (point) 'aibo-chat-id)))
+           (column (current-column))
            (pins (aibo:--get sidebar "pinned"))
            (pin-ids (mapcar (lambda (chat) (aibo:--get chat "id")) pins))
            (active (seq-remove (lambda (chat) (member (aibo:--get chat "id") pin-ids))
@@ -151,7 +205,13 @@
        (setq index (aibo:--sidebar-section
                     "UNREAD" (aibo:--get sidebar "unread") index))
        (aibo:--sidebar-section "READ" (seq-take (aibo:--get sidebar "read")
-                                                (max 0 (- 50 index))) index)))
+                                                (max 0 (- 50 index))) index))
+      ;; Follow the chat, not its old slot, even if a websocket refresh wins.
+      (when (member pin-at-point pin-ids)
+        (goto-char (point-min))
+        (when-let ((row (text-property-search-forward 'aibo-chat-id pin-at-point #'equal)))
+          (goto-char (prop-match-beginning row))
+          (move-to-column column))))
     (dolist (window (get-buffer-window-list (current-buffer) nil t))
       (aibo:--sidebar-redisplay window)))
   (when (get-buffer aibo:input-buffer) (aibo:render-input)))
@@ -167,7 +227,8 @@
   (when (frame-focus-state)
     (with-current-buffer (window-buffer (selected-window))
       (cond (aibo:buffer-chat (aibo:--get aibo:buffer-chat "id"))
-            ((and (derived-mode-p 'aibo:input-mode) (eq aibo:page 'chat)
+            ((and (or (eq aibo:layout 'full) (derived-mode-p 'aibo:input-mode))
+                  (eq aibo:page 'chat)
                   aibo:current-chat
                   (get-buffer-window (aibo:--chat-buffer-name aibo:current-chat)))
              (aibo:--get aibo:current-chat "id"))))))
@@ -175,10 +236,12 @@
 (defun aibo:--read-viewed-chat ()
   (let ((id (aibo:--viewed-chat-id)) (now (float-time)))
     (unless (equal id aibo:viewed-chat-id)
-      (setq aibo:viewed-chat-id id aibo:viewed-since now))
-    (when (and id aibo:viewed-since (>= (- now aibo:viewed-since) 15))
+      (setq aibo:viewed-chat-id id aibo:viewed-since nil))
+    (when (and id (or (null aibo:viewed-since) (>= (- now aibo:viewed-since) 30)))
       (setq aibo:viewed-since now)
       (aibo:api-read-chat-notifications id (lambda (_response) (aibo:refresh-sidebar))))))
+
+(add-hook 'post-command-hook #'aibo:--read-viewed-chat)
 
 (unless (timerp aibo:read-timer)
   (setq aibo:read-timer (run-with-timer 1 1 #'aibo:--read-viewed-chat)))
@@ -189,7 +252,6 @@
          (chat (or (aibo:--get item "chat") item))
          (chat-id (aibo:--get chat "id")))
     (unless chat (user-error "No notification at that index"))
-    (aibo:api-read-chat-notifications chat-id (lambda (_response) (aibo:refresh-sidebar)))
     (aibo:open-chat-id chat-id)))
 
 (provide 'aibo-ui-sidebar)

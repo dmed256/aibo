@@ -38,7 +38,36 @@
 (defvar aibo:refresh-generation 0)
 (defvar aibo:reconcile-callback nil)
 (defvar aibo:input-return-window nil)
-(defvar aibo:submitting nil)
+(defvar aibo:submitting nil "Non-nil only while creating a new manager chat.")
+(defvar aibo:outbox (make-hash-table :test #'equal)
+  "Locally queued or failed messages by chat ID.")
+
+(defun aibo:--outbox-chat (chat)
+  "Merge optimistic messages with stored messages by submission identity."
+  (let* ((id (aibo:--get chat "id"))
+         (pending (gethash id aibo:outbox))
+         (copy (copy-hash-table chat))
+         (messages
+          (mapcar
+           (lambda (message)
+             (let* ((data (aibo:--get message "data"))
+                    (request-id (aibo:--get data "submission_id"))
+                    (local (seq-find (lambda (item) (equal (aibo:--get item "id") request-id)) pending)))
+               (when local (setq pending (delq local pending)))
+               (when (and local (equal (aibo:--get data "submission_state") "sent"))
+                 (puthash id (delq local (gethash id aibo:outbox)) aibo:outbox))
+               (if (and local (not (equal (aibo:--get data "submission_state") "sent"))
+                        (or (equal (aibo:--get (aibo:--get local "data") "submission_state") "sending")
+                            (not (equal (aibo:--get data "submission_state") "failed"))))
+                   local message)))
+           (aibo:--get chat "messages"))))
+    (puthash "messages" (append messages pending) copy)
+    copy))
+
+(defun aibo:--chat-sending-p (chat)
+  (seq-some (lambda (message)
+              (equal (aibo:--get (aibo:--get message "data") "submission_state") "sending"))
+            (gethash (aibo:--get chat "id") aibo:outbox)))
 (defvar aibo:title-updates (make-hash-table :test #'equal))
 (defvar-local aibo:input-chrome nil)
 (defvar-local aibo:input-viewport nil)
@@ -84,16 +113,20 @@
 
 (defun aibo:--status-circle (chat)
   (let ((status (aibo:--get chat "status")))
-    (cond ((aibo:--active-p chat)
+    (cond ((aibo:--get chat "pending_approval_ids")
+           (propertize "●" 'face 'aibo:approval-face 'help-echo "Waiting for approval"))
+          ((aibo:--active-p chat)
            (propertize "●" 'face 'aibo:green-face))
           ((member status '("interrupted" "cancelled" "error" "blocked"))
            (propertize "●" 'face 'aibo:error-face))
           (t (propertize "●" 'face 'aibo:muted-face)))))
 
-(defun aibo:--badge (chat &optional omit-location integrated-status)
+(defun aibo:--badge (chat &optional omit-location integrated-status context-name)
+  "Render CHAT's badge, optionally replacing its location with CONTEXT-NAME."
   (let* ((location (aibo:--get chat "location"))
-         (location-name (unless (or omit-location (equal (aibo:--get chat "kind") "manager"))
-                          (aibo:--get location "name"))))
+         (location-name (or context-name
+                            (unless (or omit-location (equal (aibo:--get chat "kind") "manager"))
+                              (aibo:--get location "name")))))
     (concat (if integrated-status
                 (let ((text (concat " " (aibo:--status-circle chat) " "
                                     (aibo:--chat-label chat) " ")))

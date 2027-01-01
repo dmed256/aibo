@@ -21,7 +21,8 @@
 
 (defcustom aibo:model-combos nil
   "Ordered (MODEL EFFORT) presets for `aibo:model-select'.
-The first preset is automatic.  An empty list keeps the server settings."
+The first preset is automatic.  With no presets, the picker loads available
+models from the server; no override is sent until a model is selected."
   :type '(repeat (list (string :tag "Model") (string :tag "Effort")))
   :group 'aibo)
 
@@ -59,6 +60,14 @@ The first preset is automatic.  An empty list keeps the server settings."
   '((t :foreground "#8ae234"))
   "Aibo green foreground."
   :group 'aibo)
+
+(defface aibo:approval-face
+  '((t :foreground "#f6d365"))
+  "Waiting for an approval." :group 'aibo)
+
+(defface aibo:approval-badge-face
+  '((t :foreground "#fff2bf" :background "#745d21"))
+  "Approval message label." :group 'aibo)
 
 (defface aibo:inactive-green-face
   '((t :foreground "#52882f"))
@@ -136,6 +145,17 @@ The first preset is automatic.  An empty list keeps the server settings."
 (defface aibo:user-message-face
   '((t :inherit aibo:blue-bg-face))
   "User message body."
+  :group 'aibo)
+
+;; Terminal faces can't use alpha: 25% #343740 over the workspace background.
+(defface aibo:sending-message-face
+  '((t :foreground "#ffffff" :background "#1d1f25" :extend t))
+  "User message awaiting delivery."
+  :group 'aibo)
+
+(defface aibo:sending-badge-face
+  '((t :foreground "#ffffff" :background "#555963"))
+  "User badge while sending."
   :group 'aibo)
 
 (defface aibo:error-message-face

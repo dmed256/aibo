@@ -3,6 +3,7 @@
 (require 'aibo-ui-base)
 (require 'json)
 (defvar aibo:history-loaded-p)
+(declare-function aibo:resend-message "aibo-ui-input")
 (declare-function aibo:render-chat "aibo-ui-chat")
 (declare-function aibo:open-chat-link "aibo-ui-chat")
 (declare-function aibo:activate "aibo-ui-chat")
@@ -20,23 +21,59 @@
              (goto-char (point-min))
              (search-forward "\0" nil t)))))
 
+(defun aibo:--link-target (button)
+  "Return BUTTON's resolved (PATH . LINE), without opening or reading files."
+  (save-match-data
+    (let* ((case-fold-search t)
+           (raw (button-get button 'aibo-path))
+           (url (string-match-p "\\`\\(?:https?://\\|aibo:\\)" raw))
+           (label (button-label button))
+           (line (unless url
+                   (cond ((string-match "\\`\\(.+\\):\\([1-9][0-9]*\\)\\'" raw)
+                          (prog1 (string-to-number (match-string 2 raw))
+                            (setq raw (match-string 1 raw))))
+                         ((string-match "\\`\\[[^]\n]+:\\([1-9][0-9]*\\)\\](" label)
+                          (string-to-number (match-string 1 label))))))
+           (cwd (aibo:--get (aibo:--get aibo:buffer-chat "location") "path"))
+           (path (if url raw
+                   (expand-file-name raw (or cwd default-directory)))))
+      (cons path line))))
+
+(defun aibo:--link-at-point ()
+  "Return the resolved path or URL of the link under point."
+  (when-let* ((button (button-at (point)))
+              (path (button-get button 'aibo-path)))
+    (car (aibo:--link-target button))))
+
+(defun aibo:copy-link-or-region ()
+  "Copy the selected region, or the link target under point."
+  (interactive)
+  (if (use-region-p)
+      (call-interactively #'kill-ring-save)
+    (if-let ((path (aibo:--link-at-point)))
+        (progn (kill-new path) (aibo:--echo (concat "Copied " path)))
+      (call-interactively #'kill-ring-save))))
+
+(defvar-local aibo:link-echo nil)
+
+(defun aibo:--echo-link-at-point ()
+  "Show link destinations in the echo area without replacing command feedback."
+  (unless (active-minibuffer-window)
+    (let ((path (aibo:--link-at-point))
+          (message-log-max nil))
+      (when (or (not (current-message)) (equal (current-message) aibo:link-echo))
+        (cond (path (message "%s" path))
+              (aibo:link-echo (message nil))))
+      (setq aibo:link-echo path))))
+
 (defun aibo:open-link (button)
   "Open BUTTON's target in cowork mode, honoring :LINE in its path or label.
 A line in the target takes precedence over one in the Markdown label."
   (let* ((case-fold-search t)
-         (raw (button-get button 'aibo-path))
-         (url (string-match-p "\\`\\(?:https?://\\|aibo:\\)" raw))
-         (label (button-label button))
-         (line (unless url
-                 (cond ((string-match "\\`\\(.+\\):\\([1-9][0-9]*\\)\\'" raw)
-                        (prog1 (string-to-number (match-string 2 raw))
-                          (setq raw (match-string 1 raw))))
-                       ((string-match "\\`\\[[^]\n]+:\\([1-9][0-9]*\\)\\](" label)
-                        (string-to-number (match-string 1 label))))))
-         (cwd (aibo:--get (aibo:--get aibo:buffer-chat "location") "path"))
-         (path (if url raw
-                 (expand-file-name raw (or cwd default-directory)))))
-    (cond ((string-match-p "\\`aibo:" raw) (aibo:open-chat-link raw))
+         (target (aibo:--link-target button))
+         (path (car target))
+         (line (cdr target)))
+    (cond ((string-match-p "\\`aibo:" path) (aibo:open-chat-link path))
           ((string-match-p "\\`https?://" path) (browse-url path))
           ((aibo:--external-file-p path)
            (start-process "aibo-open" nil "open" (expand-file-name path))
@@ -250,6 +287,60 @@ A line in the target takes precedence over one in the Markdown label."
                                                  (or (aibo:--get error "message") "Tool call failed")))
                              'face 'aibo:error-face) "\n")))
 
+(defun aibo:--approval-p (message)
+  (and (equal (aibo:--get message "kind") "event")
+       (equal (aibo:--get (aibo:--get message "data") "event") "approval")))
+
+(defun aibo:--decide-approval (button)
+  (let* ((id (button-get button 'approval-id))
+         (decision (button-get button 'decision))
+         (chat-id (button-get button 'chat-id))
+         (request (seq-find (lambda (item)
+                              (and (equal id (aibo:--get item "id"))
+                                   (equal chat-id (aibo:--get item "chat_id"))))
+                            aibo:approvals)))
+    (unless request (user-error "Approval is no longer available"))
+    (when (and (yes-or-no-p (format "%s for %s? " (button-label button)
+                                    (aibo:--get request "label")))
+               (memq request aibo:approvals))
+      (aibo:api--request "POST" (concat "/api/approvals/" id) (list :decision decision)
+                         (lambda (_result) (aibo:--echo "Decision sent"))))))
+
+(defun aibo:--insert-approval (chat message)
+  (let* ((data (aibo:--get message "data"))
+         (id (aibo:--get data "approval_id"))
+         (decision (aibo:--get data "decision"))
+         (choices (aibo:--get data "choices")))
+    ;; Show commands and diffs literally, including any Markdown delimiters.
+    (insert (aibo:--get message "content") "\n")
+    (cond (decision
+           (insert "Decision: " (or (aibo:--get choices decision) decision)))
+          ((member id (aibo:--get chat "pending_approval_ids"))
+           (maphash (lambda (key label)
+                      (insert-text-button (concat "[" label "]")
+                                          'face 'aibo:approval-face 'follow-link t
+                                          'action #'aibo:--decide-approval
+                                          'chat-id (aibo:--get chat "id")
+                                          'approval-id id 'decision key)
+                      (insert "  "))
+                    choices))
+          (t (insert "No longer pending")))
+    (insert "\n")))
+
+(defun aibo:--human-bytes (bytes)
+  (cond ((< bytes 1024) (format "%d B" bytes))
+        ((< bytes (* 1024 1024)) (format "%.1f KB" (/ bytes 1024.0)))
+        (t (format "%.1f MB" (/ bytes 1048576.0)))))
+
+(defun aibo:--insert-attachment (index path size)
+  (insert (format "img%d: " index))
+  (insert-text-button (file-name-nondirectory path)
+                      'face 'aibo:link-face 'follow-link t
+                      'help-echo path 'aibo-path path 'action #'aibo:open-link)
+  (when size
+    (insert "  " (propertize (aibo:--human-bytes size) 'face 'aibo:muted-face)))
+  (insert "\n"))
+
 (defun aibo:--insert-message (chat message)
   (let* ((kind (aibo:--get message "kind"))
          (message-start (point))
@@ -260,24 +351,39 @@ A line in the target takes precedence over one in the Markdown label."
          (reasoning-p (and (equal kind "event")
                            (equal (or (aibo:--get item "type") (aibo:--get message "content")) "reasoning")))
          (file-p (and (equal kind "event") (equal (aibo:--get item "type") "fileChange")))
+         (image-key (pcase (aibo:--get item "type")
+                      ("imageView" "path")
+                      ("imageGeneration" "savedPath")))
          (mcp-p (equal (aibo:--get item "type") "mcpToolCall"))
          (user-p (string= kind "user"))
+         (approval-p (aibo:--approval-p message))
+         (delivery (and user-p (aibo:--get (aibo:--get message "data") "submission_state")))
+         (sending-p (equal delivery "sending"))
          (error-p (string= kind "error"))
          (internal-p (not (member kind '("user" "assistant" "error"))))
-         (header (cond (user-p (propertize " user " 'face 'aibo:user-badge-face))
+         (header (cond (sending-p (propertize " user " 'face 'aibo:sending-badge-face))
+                       (user-p (propertize " user " 'face 'aibo:user-badge-face))
+                       (approval-p (propertize " approval " 'face 'aibo:approval-badge-face))
                        (error-p (propertize " error " 'face 'aibo:error-badge-face))
                        (exec-p (propertize " exec " 'face 'aibo:internal-badge-face))
                        (reasoning-p (propertize " reasoning " 'face 'aibo:internal-badge-face))
                        (file-p (propertize " file change " 'face 'aibo:internal-badge-face))
+                       (image-key (propertize " image " 'face 'aibo:internal-badge-face))
                        (mcp-p (propertize " mcp " 'face 'aibo:internal-badge-face))
                        (internal-p (propertize (format " %s " (downcase (or kind "message")))
                                                'face 'aibo:internal-badge-face))
                        (t (aibo:--badge chat nil t))))
-         (face (cond (user-p 'aibo:user-message-face)
+         (face (cond (sending-p 'aibo:sending-message-face)
+                     ((equal delivery "failed") 'aibo:error-message-face)
+                     (user-p 'aibo:user-message-face)
+                     (approval-p 'aibo:orange-bg-face)
                      (error-p 'aibo:error-message-face)
                      (internal-p 'aibo:internal-message-face)
                      (t (aibo:--message-face chat))))
-         (border-face (cond (user-p 'aibo:blue-face)
+         (border-face (cond (sending-p 'aibo:muted-face)
+                            ((equal delivery "failed") 'aibo:error-face)
+                            (user-p 'aibo:blue-face)
+                            (approval-p 'aibo:approval-face)
                             (error-p 'aibo:error-face)
                             (internal-p 'aibo:muted-face)
                             ((string= (aibo:--get chat "kind") "bot") 'aibo:purple-face)
@@ -288,26 +394,40 @@ A line in the target takes precedence over one in the Markdown label."
         (insert (propertize (concat " " age) 'face 'aibo:muted-face))))
     (insert "\n")
     (unless (and reasoning-p (not raw-p))
-      (let ((start (point)))
-	(cond (raw-p (if item (aibo:--insert-json item)
+      (let ((start (point))
+            (paths (aibo:--get (aibo:--get message "data") "attachments"))
+            (metadata (aibo:--get message "attachments"))
+            content-start)
+        (cl-loop for path in paths for index from 1 do
+                 (when (stringp path)
+                   (aibo:--insert-attachment
+                    index path (or (aibo:--get (pop metadata) "size")
+                                   (and delivery (file-attribute-size (file-attributes path)))))))
+        (setq content-start (point))
+	(cond (approval-p (aibo:--insert-approval chat message))
+              ((and paths (string-empty-p (aibo:--get message "content"))))
+              (raw-p (if item (aibo:--insert-json item)
                        (insert (or (aibo:--get message "content") "") "\n")))
               (file-p (aibo:--insert-file-changes item))
               (mcp-p (aibo:--insert-mcp item))
+              (image-key
+               (let ((path (aibo:--get item image-key)))
+                 (if (and (stringp path) (file-name-absolute-p path))
+                     (insert-text-button (concat "[" (file-name-nondirectory path) "]")
+                                         'face 'aibo:link-face 'follow-link t
+                                         'help-echo path 'aibo-path path 'aibo-image-preview t
+                                         'action #'aibo:open-link)
+                   (insert "Image path unavailable"))
+                 (insert "\n")))
               (t
                (insert (if exec-p (or (aibo:--get item "command") "Command unavailable")
                          (aibo:--get message "content")) "\n")))
 	(add-face-text-property start (point) face t)
-	(when (and exec-p (not raw-p)) (aibo:--fontify-shell start (point)))
+	(when (and exec-p (not raw-p)) (aibo:--fontify-shell content-start (point)))
 	;; Shell syntax is literal, not Markdown (backticks, #, links, etc.).
-	(unless (or raw-p exec-p file-p mcp-p)
-          (aibo:--fontify-markdown start (point))
-          (aibo:--buttonize-links start (point)))
-	(dolist (path (aibo:--get (aibo:--get message "data") "attachments"))
-          (when (stringp path)
-            (insert-text-button (concat "[" (file-name-nondirectory path) "]")
-				'face 'aibo:link-face 'follow-link t
-				'aibo-path path 'action #'aibo:open-link)
-            (insert "\n")))
+	(unless (or raw-p exec-p file-p mcp-p image-key approval-p)
+          (aibo:--fontify-markdown content-start (point))
+          (aibo:--buttonize-links content-start (point)))
 	(let ((end (point)))
           (save-excursion
             (goto-char start)
@@ -322,6 +442,13 @@ A line in the target takes precedence over one in the Markdown label."
 		(add-text-properties (point) finish `(line-prefix ,prefix wrap-prefix ,prefix))
 		(goto-char finish)))))))
     (when user-p
+      (when (equal delivery "failed")
+        (insert (or (aibo:--get (aibo:--get message "data") "submission_error")
+                    "Could not send message") "\n")
+        (add-face-text-property message-start (point) 'aibo:error-face)
+        (insert-text-button "[resend message]" 'face 'aibo:error-face
+                            'action (lambda (_button) (aibo:resend-message chat message)))
+        (insert "\n"))
       (put-text-property message-start (point) 'aibo-goal-message-id (aibo:--get message "id")))
     (insert "\n")
     (put-text-property message-start (point) 'aibo-message-id (aibo:--message-id message))))
@@ -382,6 +509,7 @@ A line in the target takes precedence over one in the Markdown label."
         hidden)
     (dolist (message messages)
       (if (or (aibo:--get (aibo:--get message "data") "hidden_count")
+              (aibo:--approval-p message)
               (member (aibo:--get message "kind") '("user" "assistant" "error")))
           (progn
             (when hidden
@@ -433,24 +561,45 @@ A line in the target takes precedence over one in the Markdown label."
            (with-current-buffer buffer (setq aibo:older-loading nil)))
          (message "Could not load older messages · press RET to retry"))))))
 
-(defun aibo:--fetch-details (data &optional after)
+(defun aibo:--fetch-details (data &optional before)
   (let* ((buffer (current-buffer))
          (first (aibo:--get data "first_id"))
          (last (aibo:--get data "last_id"))
-         (entry (gethash first aibo:detail-cache)))
+         (count (aibo:--get data "hidden_count"))
+         (entry (gethash first aibo:detail-cache))
+         (previous (plist-get entry :last))
+         (old-count (plist-get entry :count))
+         (growth (and count old-count (> count old-count)
+                      (not (equal last previous)) (- count old-count)))
+         ;; Both endpoints are inclusive. Avoid fetching the previous tool
+         ;; output again in the common case of one new message.
+         (start (cond ((equal growth 1) last) (growth previous) (t first))))
+    ;; A growing range must refresh its newest page before paging backward.
+    (unless (equal last previous) (setq before nil))
     (unless (eq (plist-get entry :state) 'loading)
-      (puthash first (plist-put entry :state 'loading) aibo:detail-cache)
+      (puthash first (plist-put (copy-sequence entry) :state 'loading) aibo:detail-cache)
       (aibo:api--request
        "GET" (format "/api/chats/%s/details?first=%s&last=%s%s"
-                     (aibo:--get aibo:buffer-chat "id") first last
-                     (if after (concat "&after=" after) "")) nil
+                     (aibo:--get aibo:buffer-chat "id") start last
+                     (if before (concat "&before=" before) "")) nil
        (lambda (page)
          (when (buffer-live-p buffer)
            (with-current-buffer buffer
-             (puthash first (list :last last :messages (append (and after (plist-get entry :messages))
-                                                               (aibo:--get page "messages"))
-                                  :next (aibo:--get page "next_after")) aibo:detail-cache)
-             (aibo:render-chat aibo:buffer-chat t t))))
+             (let ((messages (aibo:--get page "messages"))
+                   (next (aibo:--get page "next_before"))
+                   (cached (plist-get entry :messages)))
+               ;; Keep older pages unless a burst exceeded the page size.
+               (cond (before (setq messages (append cached messages)))
+                     ((and growth (<= growth (length messages)))
+                      (setq messages (append (seq-take messages growth) cached)
+                            next (plist-get entry :next))))
+               (puthash first (list :last last :count count :messages messages :next next)
+                        aibo:detail-cache))
+             ;; The compact body hasn't changed since the request. Repaint
+             ;; new arrivals with the same bottom-following rules as chat.
+             (when (member first aibo:expanded-groups)
+               (setq-local aibo:rendered-body nil)
+               (aibo:render-chat aibo:buffer-chat t (not growth))))))
        (lambda (_error)
          (when (buffer-live-p buffer)
            (with-current-buffer buffer
@@ -459,12 +608,18 @@ A line in the target takes precedence over one in the Markdown label."
          (message "Could not load details · press RET to retry"))))))
 
 (defun aibo:--insert-details (message)
-  "Insert only a summary; fetch bounded detail pages on explicit expansion."
+  "Keep expanded groups current and leave collapsed groups unloaded."
   (unless aibo:detail-cache (setq aibo:detail-cache (make-hash-table :test #'equal)))
   (let* ((data (aibo:--get message "data"))
          (first (aibo:--get data "first_id"))
          (entry (gethash first aibo:detail-cache))
          (expanded (member first aibo:expanded-groups)))
+    ;; A request's callback renders the latest snapshot, catching any growth
+    ;; during the request without issuing concurrent fetches or retrying errors.
+    (when (and expanded (not (plist-get entry :state))
+               (not (equal (plist-get entry :last) (aibo:--get data "last_id"))))
+      (aibo:--fetch-details data)
+      (setq entry (gethash first aibo:detail-cache)))
     (insert-text-button
      (format "[%s hidden messages] %s" (aibo:--get data "hidden_count") (if expanded "▾" "▸"))
      'face 'aibo:hidden-message-face 'aibo-group-id first
@@ -472,24 +627,25 @@ A line in the target takes precedence over one in the Markdown label."
                (if (and expanded (not (eq (plist-get entry :state) 'error)))
                    (setq aibo:expanded-groups (delete first aibo:expanded-groups))
                  (cl-pushnew first aibo:expanded-groups :test #'equal)
-                 (when (or (not entry) (eq (plist-get entry :state) 'error)
-                           (not (equal (plist-get entry :last) (aibo:--get data "last_id"))))
-                   (aibo:--fetch-details data)))
+                 (when (eq (plist-get entry :state) 'error)
+                   (aibo:--fetch-details data (plist-get entry :next))))
                (aibo:render-chat aibo:buffer-chat t t)))
     (insert "\n\n")
     (when expanded
-      (dolist (detail (plist-get entry :messages))
-        (unless (aibo:--routine-turn-p detail)
-          (aibo:--insert-message aibo:buffer-chat detail)))
-      (cond ((eq (plist-get entry :state) 'loading) (insert "Loading details…\n\n"))
+      (cond ((and (eq (plist-get entry :state) 'loading) (not (plist-get entry :messages)))
+             (insert "Loading details…\n\n"))
             ((eq (plist-get entry :state) 'error) (insert "Could not load details · RET above to retry\n\n"))
-            ((or (plist-get entry :next)
-                 (not (equal (plist-get entry :last) (aibo:--get data "last_id"))))
-             (insert-text-button "[Load more details]" 'face 'aibo:hidden-message-face
+            ((plist-get entry :next)
+             (insert-text-button "[Load older details]"
+                                 'face 'aibo:hidden-message-face
                                  'action (lambda (_button)
                                            (aibo:--fetch-details data (plist-get entry :next))
                                            (aibo:render-chat aibo:buffer-chat t t)))
-             (insert "\n\n"))))))
+             (insert "\n\n")))
+      ;; The API pages newest first. Display those pages in transcript order.
+      (dolist (detail (reverse (plist-get entry :messages)))
+        (unless (aibo:--routine-turn-p detail)
+          (aibo:--insert-message aibo:buffer-chat detail))))))
 
 (provide 'aibo-ui-messages)
 ;;; aibo-ui-messages.el ends here

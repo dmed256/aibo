@@ -91,23 +91,29 @@
                    "unassigned=true"))
    nil on-success on-error))
 
-(defun aibo:api-get-chats-sync (&optional query limit)
-  (let* ((parameters (delq nil
-                           (list (and query
-                                      (concat "query=" (url-hexify-string query)))
-                                 (and limit (format "limit=%d" limit)))))
-         (url (concat aibo:server-url "/api/chats"
-                      (and parameters
-                           (concat "?" (string-join parameters "&")))))
-         (buffer (url-retrieve-synchronously url t t 2)))
+(defun aibo:api--get-sync (path &optional timeout)
+  "Read PATH synchronously, waiting at most TIMEOUT seconds."
+  (let ((buffer (url-retrieve-synchronously
+                 (concat aibo:server-url path) t t (or timeout 2))))
     (unless buffer (user-error "Aibo server is unavailable"))
     (unwind-protect
         (with-current-buffer buffer
           (when (and url-http-response-status (>= url-http-response-status 400))
-            (user-error "Aibo search failed with HTTP %s"
-                        url-http-response-status))
-          (or (aibo:api--decode-buffer) nil))
+            (user-error "Aibo request failed: HTTP %s%s"
+                        url-http-response-status
+                        (if-let ((detail (aibo:api--error-detail)))
+                            (concat ": " detail) "")))
+          (aibo:api--decode-buffer))
       (kill-buffer buffer))))
+
+(defun aibo:api-get-chats-sync (&optional query limit)
+  (let ((parameters (delq nil
+                          (list (and query
+                                     (concat "query=" (url-hexify-string query)))
+                                (and limit (format "limit=%d" limit))))))
+    (aibo:api--get-sync
+     (concat "/api/chats"
+             (and parameters (concat "?" (string-join parameters "&")))))))
 
 (defun aibo:api-get-chat (chat-id on-success &optional on-error)
   (aibo:api--request "GET" (format "/api/chats/%s/history" chat-id) nil on-success on-error))
@@ -123,15 +129,25 @@
 (defvar aibo:chat-models (make-hash-table :test #'equal)
   "Session model overrides by chat ID.  Nil identifies the unsent manager draft.")
 
+(defvar aibo:catalog-model-combos nil
+  "Session model choices from the server, with nil for server defaults.")
+
+(defun aibo:--model-combos ()
+  "Return configured presets or the loaded model catalog."
+  (or aibo:model-combos aibo:catalog-model-combos))
+
 (defun aibo:--model-index (chat-id)
   (if-let ((selected (gethash chat-id aibo:chat-models)))
       selected
     0))
 
-(defun aibo:api-submit (chat-id text attachments on-success &optional on-error)
+(defun aibo:api-submit (chat-id text attachments on-success &optional on-error request-id)
   (let ((body `((text . ,text) (attachments . ,(vconcat attachments)))))
-    (when-let ((combo (nth (aibo:--model-index chat-id) aibo:model-combos)))
-      (push `(combo . ((model . ,(car combo)) (effort . ,(cadr combo)))) body))
+    (when request-id (push `(request_id . ,request-id) body))
+    (when-let ((combo (nth (aibo:--model-index chat-id) (aibo:--model-combos))))
+      (push `(combo . ,(append `((model . ,(car combo)))
+                               (when (cadr combo) `((effort . ,(cadr combo))))
+                               (when (nth 2 combo) `((service_tier . ,(nth 2 combo)))))) body))
     (aibo:api--request
      "POST" (format "/api/chats/%s/submit?compact=true" chat-id)
      body on-success on-error)))
