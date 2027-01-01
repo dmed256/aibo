@@ -29,9 +29,19 @@ class BouncerClient:
         return await self._request("GET", "/account/rate-limits", timeout=4)
 
     async def start_thread(
-        self, *, cwd: str, instructions: str, model: str | None = None
+        self,
+        *,
+        cwd: str,
+        instructions: str,
+        model: str | None = None,
+        service_tier: str | None = None,
     ) -> dict[str, Any]:
-        body = {"cwd": cwd, "instructions": instructions, "model": model}
+        body = {
+            "cwd": cwd,
+            "instructions": instructions,
+            "model": model,
+            "service_tier": service_tier,
+        }
         return await self._request("POST", "/threads", json=body)
 
     async def resume_thread(self, thread_id: str) -> dict[str, Any]:
@@ -55,6 +65,7 @@ class BouncerClient:
         context: str | None = None,
         model: str | None = None,
         model_reasoning_effort: str | None = None,
+        service_tier: str | None = None,
     ) -> dict[str, Any]:
         return await self._request(
             "POST",
@@ -66,6 +77,7 @@ class BouncerClient:
                 "context": context,
                 "model": model,
                 "model_reasoning_effort": model_reasoning_effort,
+                "service_tier": service_tier,
             },
         )
 

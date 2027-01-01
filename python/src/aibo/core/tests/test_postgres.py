@@ -776,3 +776,13 @@ async def test_nul_history(notification_engine: AsyncEngine) -> None:
         assert stored is not None
         assert stored.content == "updated␀text"
         assert stored.data == {"output": "new␀output"}
+
+
+async def test_outbox_delivery(
+    notification_engine: AsyncEngine, tmp_path: Path
+) -> None:
+    from aibo.core.tests.test_submissions import test_outbox_retry
+
+    factory = async_sessionmaker(notification_engine, expire_on_commit=False)
+    async with factory() as db:
+        await test_outbox_retry(db, tmp_path)

@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI
@@ -246,3 +247,71 @@ async def test_missing_rollout(
                 "objective": "Repair the UI",
                 "status": "unavailable",
             }
+
+
+async def test_outbox_retry(db: AsyncSession, tmp_path: Path) -> None:
+    import sqlalchemy as sa
+
+    from aibo.db.models import ChatMessageModel
+
+    app = FastAPI()
+    app.include_router(router)
+    bouncer = FakeBouncer()
+
+    async def test_db() -> AsyncIterator[AsyncSession]:
+        yield db
+
+    app.dependency_overrides[get_db] = test_db
+    app.dependency_overrides[get_bouncer] = lambda: bouncer
+    location = LocationModel(name="outbox", path=str(tmp_path / "missing"))
+    db.add(location)
+    await db.flush()
+    chat = await workspace.create_chat(
+        db, kind=workspace.ChatKind.BOT, location_id=location.id
+    )
+    await db.commit()
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        path = f"/api/chats/{chat.id}/submit?compact=true"
+        body = {"text": "Keep this message", "request_id": "retry-1"}
+        response = await client.post(path, json=body)
+        assert response.status_code == 422
+        stored = await db.scalar(
+            sa.select(ChatMessageModel).where(
+                ChatMessageModel.external_id == "submit:retry-1"
+            )
+        )
+        assert stored is not None
+        assert stored.data["submission_state"] == "failed"
+        original_id = stored.id
+        Path(location.path).mkdir()
+        with patch.object(bouncer, "start_turn", side_effect=BouncerError("offline")):
+            assert (await client.post(path, json=body)).status_code == 502
+        response = await client.post(path, json=body)
+        assert response.status_code == 200
+        user = next(
+            m for m in response.json()["chat"]["messages"] if m["kind"] == "user"
+        )
+        assert user["id"] == str(original_id)
+        assert user["data"]["submission_state"] == "sent"
+        replay = await client.post(path, json=body)
+        assert replay.status_code == 200
+        assert replay.json()["turn_id"] == response.json()["turn_id"]
+        assert len(bouncer.turns) == 1
+        assert (
+            await db.scalar(
+                sa.select(sa.func.count())
+                .select_from(ChatMessageModel)
+                .where(
+                    ChatMessageModel.chat_id == chat.id, ChatMessageModel.kind == "user"
+                )
+            )
+            == 1
+        )
+        stored = await db.get(ChatMessageModel, original_id)
+        assert stored is not None
+        stored.data = {**stored.data, "submission_state": "sending"}
+        await db.commit()
+        assert (await client.post(path, json=body)).status_code == 409
+        assert len(bouncer.turns) == 1

@@ -61,6 +61,9 @@ class ChatModel(TimestampMixin, BaseDBModel):
     codex_thread_id: orm.Mapped[str | None] = orm.mapped_column(
         sa.String(100), unique=True
     )
+    model_override: orm.Mapped[str | None] = orm.mapped_column(sa.String(200))
+    model_reasoning_effort: orm.Mapped[str | None] = orm.mapped_column(sa.String(200))
+    model_service_tier: orm.Mapped[str | None] = orm.mapped_column(sa.String(32))
     active_turn_id: orm.Mapped[str | None] = orm.mapped_column(sa.String(100))
     goal_enabled: orm.Mapped[bool] = orm.mapped_column(
         default=False, server_default=sa.false()

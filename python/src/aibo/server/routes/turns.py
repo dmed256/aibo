@@ -1,16 +1,19 @@
+import asyncio
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
+import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aibo.bouncer.client import BouncerClient, BouncerError
+from aibo.common.time import now_utc
 from aibo.core import workspace
-from aibo.core.settings import get_models
+from aibo.core.settings import default_service_tier, get_models
 from aibo.core.titles import needs_title
 from aibo.db.client import get_db
-from aibo.db.models import ChatModel
+from aibo.db.models import ChatMessageModel, ChatModel
 from aibo.server import history, schemas
 from aibo.server.delegation import source_content
 from aibo.server.dependencies import get_bouncer
@@ -37,17 +40,27 @@ async def set_native_goal(
         return {"objective": objective, "status": "unavailable"} if objective else None
 
 
-async def resume_chat(bouncer: BouncerClient, chat: ChatModel) -> None:
+async def resume_chat(
+    db: AsyncSession, bouncer: BouncerClient, chat: ChatModel
+) -> None:
     if chat.codex_thread_id:
         try:
             resumed = await bouncer.resume_thread(chat.codex_thread_id)
             if "goal" in resumed:
                 chat.goal = resumed["goal"]
         except BouncerError as error:
-            never_started = not any(
-                item.kind == workspace.MessageKind.ASSISTANT
-                or item.data.get("event") in ("turn_started", "turn/completed")
-                for item in chat.messages
+            never_started = not await db.scalar(
+                sa.select(ChatMessageModel.id)
+                .where(
+                    ChatMessageModel.chat_id == chat.id,
+                    sa.or_(
+                        ChatMessageModel.kind == workspace.MessageKind.ASSISTANT,
+                        ChatMessageModel.data["event"]
+                        .as_string()
+                        .in_(["turn_started", "turn/completed"]),
+                    ),
+                )
+                .limit(1)
             )
             if "no rollout found for thread id" not in str(error) or not never_started:
                 raise
@@ -84,7 +97,7 @@ async def set_chat_goal(
         if not objective.strip():
             raise HTTPException(status_code=422, detail="Select a message with text")
     try:
-        await resume_chat(bouncer, chat)
+        await resume_chat(db, bouncer, chat)
         if chat.codex_thread_id:
             chat.goal = await set_native_goal(bouncer, chat.codex_thread_id, objective)
         else:
@@ -109,17 +122,140 @@ async def submit_message(
     db: AsyncSession = Depends(get_db),
     bouncer: BouncerClient = Depends(get_bouncer),
 ) -> schemas.StartedTurn:
-    chat = await workspace.get_chat(db, chat_id)
+    if not body.request_id:
+        return await _submit_message(chat_id, body, request, compact, db, bouncer)
+    # Claim a request in a short transaction. Never hold this lock over a model call.
+    await db.scalar(
+        sa.select(ChatModel.id).where(ChatModel.id == chat_id).with_for_update()
+    )
+    chat = await workspace.get_chat(db, chat_id, include_messages=False)
     if not chat:
         raise not_found("chat")
-    message = next(
-        (
-            message
-            for message in chat.messages
-            if message.id == body.message_id
-            and message.kind == workspace.MessageKind.USER
-        ),
-        None,
+    message = await db.scalar(
+        sa.select(ChatMessageModel).where(
+            ChatMessageModel.chat_id == chat_id,
+            ChatMessageModel.external_id == "submit:" + body.request_id,
+        )
+    )
+    if message:
+        state = message.data.get("submission_state")
+        if state == "sent":
+            if compact:
+                snapshot = await history.history(db, chat_id)
+            else:
+                full = await workspace.get_chat(db, chat_id)
+                assert full is not None
+                snapshot = schemas.Chat.from_model(full)
+            return schemas.StartedTurn(
+                chat=snapshot,
+                turn_id=message.data["submission_turn_id"],
+            )
+        if state == "sending":
+            raise HTTPException(
+                409, "This message is already sending. Check the chat before retrying."
+            )
+    else:
+        message = await workspace.append_message(
+            db,
+            chat,
+            kind=workspace.MessageKind.USER,
+            content=body.text,
+            external_id="submit:" + body.request_id,
+            data={
+                "attachments": body.attachments,
+                "user_message": body.text,
+                "submission_id": body.request_id,
+                "submission_combo": body.combo.model_dump() if body.combo else None,
+            },
+        )
+    message.data = {
+        **message.data,
+        "submission_state": "sending",
+        "submission_error": None,
+    }
+    chat.updated_at = now_utc()
+    await db.commit()
+    publish(
+        request,
+        {
+            "kind": "chat_updated",
+            "chat": schemas.ChatSummary.from_model(chat).model_dump(mode="json"),
+        },
+    )
+    try:
+        result = await _submit_message(
+            chat_id,
+            schemas.SubmitMessage(
+                message_id=message.id, combo=message.data.get("submission_combo")
+            ),
+            request,
+            compact,
+            db,
+            bouncer,
+        )
+    except (Exception, asyncio.CancelledError) as error:
+        # Even validation failures belong to the message, not the shared composer.
+        await db.rollback()
+        message = await db.scalar(
+            sa.select(ChatMessageModel).where(
+                ChatMessageModel.chat_id == chat_id,
+                ChatMessageModel.external_id == "submit:" + body.request_id,
+            )
+        )
+        if message and message.data.get("submission_state") != "sent":
+            detail = (
+                str(error.detail)
+                if isinstance(error, HTTPException)
+                else "Delivery could not be confirmed. Check the chat before resending."
+            )
+            if isinstance(error, HTTPException) and error.status_code >= 500:
+                detail += (
+                    " Delivery could not be confirmed; check the chat before resending."
+                )
+            message.data = {
+                **message.data,
+                "submission_state": "failed",
+                "submission_error": detail,
+            }
+            chat = await workspace.get_chat(db, chat_id, include_messages=False)
+            if chat:
+                chat.updated_at = now_utc()
+            await db.commit()
+            if chat:
+                publish(
+                    request,
+                    {
+                        "kind": "chat_updated",
+                        "chat": schemas.ChatSummary.from_model(chat).model_dump(
+                            mode="json"
+                        ),
+                    },
+                )
+        raise
+    return result
+
+
+async def _submit_message(
+    chat_id: UUID,
+    body: schemas.SubmitMessage,
+    request: Request,
+    compact: bool = False,
+    db: AsyncSession = Depends(get_db),
+    bouncer: BouncerClient = Depends(get_bouncer),
+) -> schemas.StartedTurn:
+    chat = await workspace.get_chat(db, chat_id, include_messages=not compact)
+    if not chat:
+        raise not_found("chat")
+    message = (
+        await db.scalar(
+            sa.select(ChatMessageModel).where(
+                ChatMessageModel.id == body.message_id,
+                ChatMessageModel.chat_id == chat.id,
+                ChatMessageModel.kind == workspace.MessageKind.USER,
+            )
+        )
+        if body.message_id
+        else None
     )
     if body.message_id and not message:
         raise not_found("user message")
@@ -155,7 +291,7 @@ async def submit_message(
         )
         if (
             chat.status != workspace.ChatStatus.BLOCKED
-            or workspace.chat_notice(chat)[0] != notice
+            or (await workspace.query_chat_notice(db, chat))[0] != notice
         ):
             await workspace.set_status(db, chat, workspace.ChatStatus.BLOCKED)
             await workspace.append_message(
@@ -171,7 +307,11 @@ async def submit_message(
                 request,
                 {
                     "kind": "chat_updated",
-                    "chat": schemas.Chat.from_model(chat).model_dump(mode="json"),
+                    "chat": (
+                        await history.history(db, chat_id)
+                        if compact
+                        else schemas.Chat.from_model(chat)
+                    ).model_dump(mode="json"),
                 },
             )
         raise HTTPException(
@@ -181,16 +321,30 @@ async def submit_message(
     validate_paths(attachments)
 
     context = await workspace.refresh_context(db, chat)
+    if attachments:
+        labels = ", ".join(
+            f"img{i} = Image #{i}" for i in range(1, len(attachments) + 1)
+        )
+        context += f"\n\nImages attached to this message, in order: {labels}."
     model: str | None
     effort: str | None
     if body.combo:
         model, effort = body.combo.model, body.combo.effort
+        service_tier = body.combo.service_tier or default_service_tier(model)
+        chat.model_override = model
+        chat.model_reasoning_effort = effort
+        chat.model_service_tier = service_tier
+    elif chat.model_override:
+        model = chat.model_override
+        effort = chat.model_reasoning_effort
+        service_tier = chat.model_service_tier
     else:
         models = await get_models(db)
         if chat.kind == workspace.ChatKind.MANAGER:
             model, effort = models.manager_model, models.manager_model_reasoning_effort
         else:
             model, effort = models.bot_model, models.bot_model_reasoning_effort
+        service_tier = None
     if not message:
         message = await workspace.append_message(
             db,
@@ -211,12 +365,22 @@ async def submit_message(
     await db.commit()
 
     try:
-        await resume_chat(bouncer, chat)
+        await resume_chat(db, bouncer, chat)
         if not chat.codex_thread_id:
+            instructions = await db.scalar(
+                sa.select(ChatMessageModel.content)
+                .where(
+                    ChatMessageModel.chat_id == chat.id,
+                    ChatMessageModel.kind == workspace.MessageKind.SYSTEM,
+                )
+                .order_by(ChatMessageModel.created_at, ChatMessageModel.id)
+                .limit(1)
+            )
             response = await bouncer.start_thread(
                 cwd=cwd,
-                instructions=chat.messages[0].content,
+                instructions=instructions or "",
                 model=model,
+                service_tier=service_tier,
             )
             chat.codex_thread_id = response["thread"]["id"]
             await db.commit()
@@ -239,8 +403,15 @@ async def submit_message(
             context=context,
             model=model,
             model_reasoning_effort=effort,
+            service_tier=service_tier,
         )
         turn_id = str(response["turn"]["id"])
+        if message.data.get("submission_id"):
+            message.data = {
+                **message.data,
+                "submission_state": "sent",
+                "submission_turn_id": turn_id,
+            }
         chat.active_turn_id = turn_id
         await workspace.set_status(db, chat, workspace.ChatStatus.RUNNING)
         await workspace.append_message(
@@ -267,7 +438,11 @@ async def submit_message(
             request,
             {
                 "kind": "chat_updated",
-                "chat": schemas.Chat.from_model(chat).model_dump(mode="json"),
+                "chat": (
+                    await history.history(db, chat_id)
+                    if compact
+                    else schemas.Chat.from_model(chat)
+                ).model_dump(mode="json"),
             },
         )
         raise HTTPException(
@@ -285,14 +460,21 @@ async def submit_message(
         request,
         {
             "kind": "chat_updated",
-            "chat": schemas.ChatSummary.from_model(chat).model_dump(mode="json"),
+            "chat": schemas.ChatSummary(**result.chat.model_dump()).model_dump(
+                mode="json"
+            ),
         },
     )
     titles: TitleGenerator | None = getattr(request.app.state, "titles", None)
     if titles and needs_title(chat.title):
-        first_user = next(
-            (item for item in chat.messages if item.kind == workspace.MessageKind.USER),
-            None,
+        first_user = await db.scalar(
+            sa.select(ChatMessageModel)
+            .where(
+                ChatMessageModel.chat_id == chat.id,
+                ChatMessageModel.kind == workspace.MessageKind.USER,
+            )
+            .order_by(ChatMessageModel.created_at, ChatMessageModel.id)
+            .limit(1)
         )
         if first_user:
             original = first_user.data.get("user_message")

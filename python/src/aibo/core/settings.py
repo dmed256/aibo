@@ -1,3 +1,4 @@
+import os
 import tomllib
 from functools import lru_cache
 from pathlib import Path
@@ -59,6 +60,26 @@ async def get_models(db: AsyncSession) -> ModelSettings:
     if row:
         return ModelSettings(**row.models)
     return ModelSettings(title_model=_local_defaults(Env.get().CACHE_DIR).title_model)
+
+
+@lru_cache(maxsize=1)
+def _configured_model(path: Path, mtime_ns: int) -> str | None:
+    with path.open("rb") as config:
+        model = tomllib.load(config).get("model")
+    return model if isinstance(model, str) else None
+
+
+def default_models(settings: ModelSettings) -> dict[str, str | None]:
+    """Display the role defaults without starting Codex on sidebar refresh."""
+    path = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser() / "config.toml"
+    try:
+        fallback = _configured_model(path, path.stat().st_mtime_ns)
+    except (OSError, ValueError):
+        fallback = None
+    return {
+        "manager": settings.manager_model or fallback,
+        "bot": settings.bot_model or fallback,
+    }
 
 
 async def save_models(db: AsyncSession, models: ModelSettings) -> None:

@@ -103,6 +103,7 @@ async def test_handoff(
     assert sent.status_code == 200, sent.text
     assert bouncer.turns[-1]["text"] == expected
     assert bouncer.turns[-1]["attachments"] == paths
+    assert "img1 = Image #1, img2 = Image #2" in str(bouncer.turns[-1]["context"])
     assert sum(m["kind"] == "user" for m in sent.json()["chat"]["messages"]) == 1
     assert sent.json()["chat"]["goal"] is None
     assert sent.json()["chat"]["goal_enabled"] is False

@@ -22,6 +22,9 @@ from aibo.server.titles import TitleGenerator
 
 @pytest.mark.parametrize("kind", ["manager", "bot"])
 async def test_settings_and_submit(db: AsyncSession, tmp_path: Path, kind: str) -> None:
+    defaults = tmp_path / "cache" / "model-defaults.toml"
+    defaults.parent.mkdir(exist_ok=True)
+    defaults.write_text('[service_tiers]\n"-model" = "priority"\n')
     app = FastAPI()
     app.include_router(router)
     bouncer: Any = FakeBouncer()
@@ -115,11 +118,23 @@ async def test_settings_and_submit(db: AsyncSession, tmp_path: Path, kind: str) 
             assert bouncer.turns[-1]["model"] is None
             assert bouncer.turns[-1]["model_reasoning_effort"] is None
             assert bouncer.generate_title.await_count == 1
-            combo = {"model": "override-model", "effort": "high"}
+            combo = {
+                "model": "override-model",
+                "effort": "high",
+                "service_tier": "default",
+            }
             response = await client.post(path, json={"text": "Next", "combo": combo})
             assert response.status_code == 200
             assert bouncer.turns[-1]["model"] == combo["model"]
             assert bouncer.turns[-1]["model_reasoning_effort"] == combo["effort"]
+            assert bouncer.turns[-1]["service_tier"] == "default"
+            response = await client.post(
+                path, json={"text": "Next", "combo": {"model": "catalog-model"}}
+            )
+            assert response.status_code == 200
+            assert bouncer.turns[-1]["model"] == "catalog-model"
+            assert bouncer.turns[-1]["model_reasoning_effort"] is None
+            assert bouncer.turns[-1]["service_tier"] == "priority"
     finally:
         await titles.close()
 

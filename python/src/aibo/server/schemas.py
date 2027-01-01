@@ -111,9 +111,13 @@ class ChatRow(BaseModel):
 
 
 class ChatSummary(ChatRow):
+    model_config = ConfigDict(protected_namespaces=())
     bot_number: int | None
     manager_number: int | None
     codex_thread_id: str | None
+    model_override: str | None
+    model_reasoning_effort: str | None
+    model_service_tier: str | None
     active_turn_id: str | None
     goal_enabled: bool
     goal: dict[str, object] | None
@@ -132,6 +136,9 @@ class ChatSummary(ChatRow):
             bot_number=chat.bot_number,
             manager_number=chat.manager_number,
             codex_thread_id=chat.codex_thread_id,
+            model_override=chat.model_override,
+            model_reasoning_effort=chat.model_reasoning_effort,
+            model_service_tier=chat.model_service_tier,
             active_turn_id=chat.active_turn_id,
             goal_enabled=chat.goal_enabled,
             goal=chat.goal,
@@ -192,6 +199,7 @@ class AccountUsage(BaseModel):
 
 
 class Sidebar(BaseModel):
+    default_models: dict[str, str | None] = Field(default_factory=dict)
     pinned: list[ChatRow]
     active: list[ChatSummary]
     unread: list[Notification]
@@ -266,10 +274,14 @@ class UpdateChatLocation(BaseModel):
 
 
 class UpdateChat(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
     title: str | None = Field(default=None, min_length=1, max_length=300)
     project_id: UUID | None = None
     pinned: bool | None = None
     archived: bool | None = None
+    model: str | None = Field(default=None, max_length=200)
+    model_reasoning_effort: str | None = Field(default=None, max_length=200)
+    model_service_tier: str | None = Field(default=None, max_length=32)
 
 
 class SetGoal(BaseModel):
@@ -284,10 +296,12 @@ class CreateNotification(BaseModel):
 
 class ModelCombo(BaseModel):
     model: str = Field(min_length=1, max_length=200)
-    effort: str = Field(min_length=1, max_length=200)
+    effort: str | None = Field(default=None, min_length=1, max_length=200)
+    service_tier: str | None = Field(default=None, min_length=1, max_length=32)
 
 
 class SubmitMessage(BaseModel):
+    request_id: str | None = Field(default=None, min_length=1, max_length=100)
     combo: ModelCombo | None = None
     text: str = ""
     attachments: list[str] = Field(default_factory=list)
@@ -300,6 +314,10 @@ class SubmitMessage(BaseModel):
 
     @model_validator(mode="after")
     def has_content(self) -> "SubmitMessage":
+        if self.request_id and (
+            self.message_id or self.source_message_id or self.m_context is not None
+        ):
+            raise ValueError("request_id is only supported for direct messages")
         if self.message_id:
             if (
                 self.text

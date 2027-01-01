@@ -25,6 +25,7 @@ class StartThread(BaseModel):
     instructions: str | None = None
     model: str | None = None
     model_reasoning_effort: str | None = None
+    service_tier: str | None = None
 
 
 class StartTurn(BaseModel):
@@ -35,6 +36,7 @@ class StartTurn(BaseModel):
     context: str | None = None
     model: str | None = None
     model_reasoning_effort: str | None = None
+    service_tier: str | None = None
 
     @model_validator(mode="after")
     def has_content(self) -> "StartTurn":
@@ -88,6 +90,8 @@ async def start_thread(request: Request, body: StartThread) -> dict[str, Any]:
         params["model"] = body.model
     if body.model_reasoning_effort is not None:
         params["config"] = {"model_reasoning_effort": body.model_reasoning_effort}
+    if body.service_tier is not None:
+        params["serviceTier"] = body.service_tier
     return await get_codex(request).call("thread/start", params)
 
 
@@ -130,6 +134,8 @@ async def start_turn(
         params["effort"] = body.model_reasoning_effort or await get_codex(
             request
         ).default_effort(body.cwd, params.get("model"))
+    if body.service_tier is not None:
+        params["serviceTier"] = body.service_tier
     return await get_codex(request).call("turn/start", params)
 
 

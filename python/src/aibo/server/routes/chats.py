@@ -134,6 +134,16 @@ async def update_chat(
         chat.project_id = body.project_id
     if body.archived is not None:
         chat.archived_at = now_utc() if body.archived else None
+    if "model" in body.model_fields_set:
+        chat.model_override = body.model.strip() if body.model else None
+    if "model_reasoning_effort" in body.model_fields_set:
+        chat.model_reasoning_effort = (
+            body.model_reasoning_effort.strip() if body.model_reasoning_effort else None
+        )
+    if "model_service_tier" in body.model_fields_set:
+        chat.model_service_tier = (
+            body.model_service_tier.strip() if body.model_service_tier else None
+        )
     if chat.archived_at is not None or body.pinned is False:
         chat.pinned_at = None
     elif body.pinned and chat.pinned_at is None:
