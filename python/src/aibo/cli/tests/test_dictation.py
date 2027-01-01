@@ -11,7 +11,9 @@ from aibo.cli import dictation
 class RecorderTests(TestCase):
     @skipUnless(shutil.which("powershell.exe"), "Requires Windows PowerShell")
     def test_await_winrt_action_without_microphone(self) -> None:
-        script = dictation.WINRT + """
+        script = (
+            dictation.WINRT
+            + """
 $path = [IO.Path]::GetTempFileName()
 try {
     Await ([Windows.Storage.PathIO, Windows.Storage, ContentType=WindowsRuntime]::WriteTextAsync($path, 'done'))
@@ -20,6 +22,7 @@ try {
     [IO.File]::Delete($path)
 }
 """
+        )
         output = subprocess.check_output(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
             timeout=10,
@@ -48,6 +51,7 @@ class DictationTests(IsolatedAsyncioTestCase):
         self.codex.call.assert_awaited_with("getAuthStatus", {"includeToken": True})
         self.codex.shutdown.assert_awaited_once()
         self.backend.assert_awaited_once()
+        assert self.backend.await_args is not None
         request = self.backend.await_args.args[0]
         self.assertEqual(request.method, "POST")
         self.assertEqual(str(request.url), "https://chatgpt.com/backend-api/transcribe")

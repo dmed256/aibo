@@ -22,7 +22,9 @@ function Await($action) {
 }
 """
 
-RECORDER = WINRT + """
+RECORDER = (
+    WINRT
+    + """
 $capture = [Windows.Media.Capture.MediaCapture, Windows.Media.Capture, ContentType=WindowsRuntime]::new()
 $settings = [Windows.Media.Capture.MediaCaptureInitializationSettings, Windows.Media.Capture, ContentType=WindowsRuntime]::new()
 $settings.StreamingCaptureMode = 'Audio'
@@ -43,6 +45,7 @@ try {
     $audio.Dispose()
 }
 """
+)
 
 
 def main() -> None:
