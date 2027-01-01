@@ -143,10 +143,10 @@ document.addEventListener('keydown',event=>{
   const key=event.key.toLowerCase(),meta=event.altKey||event.metaKey;
   if(chord.length){
     event.preventDefault();chord.push(key);
-    if(chord.length===2&&['b','n','p','x'].includes(key))return;
+    if(chord.length===2&&['b','n','l','x'].includes(key))return;
     const value=chord.at(-1),command=chord.join(' ');chord=[];
-    if(command==='c p h')navigate('help');else if(command==='c p l')navigate('locations');else if(command==='c p p')navigate('projects');else if(command==='c p s')navigate('search');
-    else if(command==='c p n'){state.focus='sidebar';draw();}
+    if(command==='c l h')navigate('help');else if(command==='c l l')navigate('locations');else if(command==='c l p')navigate('projects');else if(command==='c l s')navigate('search');
+    else if(command==='c l n'){state.focus='sidebar';draw();}
     else if(command.startsWith('c b ')){const chat=state.chats.filter(c=>c.kind==='manager')[Number(value)];if(chat)dispatch('chat:'+chat.id);}
     else if(command==='c i')navigate('attachments');
     else if(command.startsWith('x ')){state.mode='cowork';state.inputOpen=false;state.page='chat';state.current=state.current||'b2';state.focus='main';state.split=value==='3'?'right':value==='2'?'below':null;draw();}

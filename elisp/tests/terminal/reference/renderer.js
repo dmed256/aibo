@@ -106,7 +106,7 @@
     const text = state.draft || '';
     const draftLayout = inputLines(text,columns-2,state.point ?? text.length);
     const attached = state.attachments || [];
-    const attachmentRows = attached.length ? attached.length + 1 : 0;
+    const attachmentRows = attached.length;
     const inputRows = Math.min(10,Math.max(1,draftLayout.lines.length),Math.max(1,Math.floor(rows/2)-3-attachmentRows));
     const composerVisible = state.mode!=='cowork' || state.inputOpen;
     const composerHeight = composerVisible ? 3 + inputRows + attachmentRows : 0;
@@ -176,7 +176,7 @@
         if(!visibleChats.length){lines.length=0;line('No conversations yet','muted');}
       } else if(page==='help') {
         heading('# Help');
-        const bindings=[['C-M-h','Home / return to full mode'],['M-0','New m# chat'],['M-1 … M-9','Open b# from the purple bar'],['C-c b 0 … 9','Open m# from the orange bar'],['C-c b','Search chats (cowork mode)'],['C-c p s','Search chats in either mode'],['C-c n 0 … z','Open a notification'],['C-c p n','Focus and scroll notifications'],['C-c p l','Locations'],['C-c p p','Projects'],['C-c p h','Help'],['M-/','Focus input; repeat to cycle targets'],['C-o','Cycle content / input; skip sidebar'],['RET','Newline in input; activate links/buttons'],['M-RET','Send draft'],['C-g','Clear; also close input in cowork'],['C-c C-i','Attach clipboard image'],['M-w','Copy literal selected text'],['C-x 0/1/2/3','Leave full mode; normal window command']];
+        const bindings=[['C-M-h','Home / return to full mode'],['M-0','New m# chat'],['M-1 … M-9','Open b# from the purple bar'],['C-c b 0 … 9','Open m# from the orange bar'],['C-c b','Search chats (cowork mode)'],['C-c l s','Search chats in either mode'],['C-c n 0 … z','Open a notification'],['C-c l n','Focus and scroll notifications'],['C-c l l','Locations'],['C-c l p','Projects'],['C-c l h','Help'],['M-/','Focus input; repeat to cycle targets'],['C-o','Cycle content / input; skip sidebar'],['RET','Newline in input; activate links/buttons'],['M-RET','Send draft'],['C-g','Clear; also close input in cowork'],['C-c C-i','Attach clipboard image'],['M-w','Copy literal selected text'],['C-x 0/1/2/3','Leave full mode; normal window command']];
         bindings.forEach(([key,description])=>lines.push({key,description}));
       } else if(page==='locations') {
         heading('# Locations');
@@ -378,10 +378,12 @@
       if(target){labelEnd=badge(1,top+2,target);put(labelEnd+2,top+2,clip(`continue '${target.title}'`,columns-labelEnd-3),'muted');}
       else {put(1,top+2,' m ','managerBadge');put(6,top+2,'New chat','muted');}
       let editY=top+3;
-      if(attached.length){put(1,editY++,'Attachments','muted');attached.forEach((attachment,index)=>{
-        put(1,editY,'[del]','link',`attachment:${index}`);put(7,editY,attachment.name,'link','scenario:link-media');
-        put(9+textWidth(attachment.name),editY,attachment.size,'muted');editY++;
-      });}
+      attached.forEach((attachment,index)=>{
+        const label = `img${index+1}: `;
+        put(1,editY,'[del]','link',`attachment:${index}`);put(7,editY,label,'base');
+        put(7+label.length,editY,attachment.name,'link','scenario:link-media');
+        put(9+label.length+textWidth(attachment.name),editY,attachment.size,'muted');editY++;
+      });
       const face=target?.kind==='bot'?'botInput':'managerInput';fill(0,editY,columns,inputRows,face);
       const offset=Math.max(0,draftLayout.cursor.row-inputRows+1);
       draftLayout.lines.slice(offset,offset+inputRows).forEach((line,index)=>put(1,editY+index,line,face));

@@ -5,12 +5,12 @@
  M-1 … M-9             Open b# from the purple bar                                              
  C-c b 0 … 9           Open m# from the orange bar                                              
  C-c b                 Search chats (cowork mode)                                               
- C-c p s               Search chats in either mode                                              
+ C-c l s               Search chats in either mode                                              
  C-c n 0 … z           Open a notification                                                      
- C-c p n               Focus and scroll notifications                                           
- C-c p l               Locations                                                                
- C-c p p               Projects                                                                 
- C-c p h               Help                                                                     
+ C-c l n               Focus and scroll notifications                                           
+ C-c l l               Locations                                                                
+ C-c l p               Projects                                                                 
+ C-c l h               Help                                                                     
  M-/                   Focus input; repeat to cycle targets                                     
  C-o                   Cycle content / input; skip sidebar                                      
  RET                   Newline in input; activate links/buttons                                 

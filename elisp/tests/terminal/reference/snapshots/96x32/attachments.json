@@ -11,13 +11,13 @@
       "x": 36,
       "y": 0,
       "width": 60,
-      "height": 24
+      "height": 25
     },
     "sidebar": {
       "x": 0,
       "y": 0,
       "width": 35,
-      "height": 24
+      "height": 25
     },
     "input": {
       "x": 1,
@@ -27,7 +27,7 @@
     },
     "bars": {
       "x": 0,
-      "y": 24,
+      "y": 25,
       "width": 96,
       "height": 3
     }
@@ -1101,6 +1101,23 @@
     [
       {
         "col": 0,
+        "text": "                                   ",
+        "face": "base"
+      },
+      {
+        "col": 35,
+        "text": "│",
+        "face": "rule"
+      },
+      {
+        "col": 36,
+        "text": "                                                            ",
+        "face": "base"
+      }
+    ],
+    [
+      {
+        "col": 0,
         "text": "          ",
         "face": "purpleBar"
       },
@@ -1280,51 +1297,34 @@
       },
       {
         "col": 1,
-        "text": "Attachments",
-        "face": "muted"
-      },
-      {
-        "col": 12,
-        "text": "                                                                                    ",
-        "face": "base"
-      }
-    ],
-    [
-      {
-        "col": 0,
-        "text": " ",
-        "face": "base"
-      },
-      {
-        "col": 1,
         "text": "[del]",
         "face": "link",
         "action": "attachment:0"
       },
       {
         "col": 6,
-        "text": " ",
+        "text": " img1: ",
         "face": "base"
       },
       {
-        "col": 7,
+        "col": 13,
         "text": "layout.png",
         "face": "link",
         "action": "scenario:link-media"
       },
       {
-        "col": 17,
+        "col": 23,
         "text": "  ",
         "face": "base"
       },
       {
-        "col": 19,
+        "col": 25,
         "text": "184.2 KB",
         "face": "muted"
       },
       {
-        "col": 27,
-        "text": "                                                                     ",
+        "col": 33,
+        "text": "                                                               ",
         "face": "base"
       }
     ],
@@ -1342,28 +1342,28 @@
       },
       {
         "col": 6,
-        "text": " ",
+        "text": " img2: ",
         "face": "base"
       },
       {
-        "col": 7,
+        "col": 13,
         "text": "sidebar-before.png",
         "face": "link",
         "action": "scenario:link-media"
       },
       {
-        "col": 25,
+        "col": 31,
         "text": "  ",
         "face": "base"
       },
       {
-        "col": 27,
+        "col": 33,
         "text": "1.3 MB",
         "face": "muted"
       },
       {
-        "col": 33,
-        "text": "                                                               ",
+        "col": 39,
+        "text": "                                                         ",
         "face": "base"
       }
     ],

@@ -23,10 +23,10 @@
     The layout checklist is ready  │                                                            
     to review.                     │                                                            
                                    │                                                            
+                                   │                                                            
            ● M-1 Make the th…  M-2 Fix notificat…  ● M-3 Inspect the…                           
  M-0 new   cb0 Plan the work…  cb1 Review termin…                                               
  ●  b2  aibo   continue 'Make the three panels stable'                                          
- Attachments                                                                                    
- [del] layout.png  184.2 KB                                                                     
+ [del] img1: layout.png  184.2 KB                                                               
  Use these as references.                                                                       
 Removed sidebar-before.png                                                                      

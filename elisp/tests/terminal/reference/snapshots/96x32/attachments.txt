@@ -22,11 +22,11 @@
     Plan the workspace redesign    │                                                            
     The layout checklist is ready  │                                                            
     to review.                     │                                                            
+                                   │                                                            
            ● M-1 Make the th…  M-2 Fix notificat…  ● M-3 Inspect the…                           
  M-0 new   cb0 Plan the work…  cb1 Review termin…                                               
  ●  b2  aibo   continue 'Make the three panels stable'                                          
- Attachments                                                                                    
- [del] layout.png  184.2 KB                                                                     
- [del] sidebar-before.png  1.3 MB                                                               
+ [del] img1: layout.png  184.2 KB                                                               
+ [del] img2: sidebar-before.png  1.3 MB                                                         
  Use these as references.                                                                       
                                                                                                 

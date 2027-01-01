@@ -11,13 +11,13 @@
       "x": 36,
       "y": 0,
       "width": 364,
-      "height": 73
+      "height": 74
     },
     "sidebar": {
       "x": 0,
       "y": 0,
       "width": 35,
-      "height": 73
+      "height": 74
     },
     "input": {
       "x": 1,
@@ -27,7 +27,7 @@
     },
     "bars": {
       "x": 0,
-      "y": 73,
+      "y": 74,
       "width": 400,
       "height": 3
     }
@@ -1884,6 +1884,23 @@
     [
       {
         "col": 0,
+        "text": "                                   ",
+        "face": "base"
+      },
+      {
+        "col": 35,
+        "text": "│",
+        "face": "rule"
+      },
+      {
+        "col": 36,
+        "text": "                                                                                                                                                                                                                                                                                                                                                                            ",
+        "face": "base"
+      }
+    ],
+    [
+      {
+        "col": 0,
         "text": "          ",
         "face": "purpleBar"
       },
@@ -2063,51 +2080,34 @@
       },
       {
         "col": 1,
-        "text": "Attachments",
-        "face": "muted"
-      },
-      {
-        "col": 12,
-        "text": "                                                                                                                                                                                                                                                                                                                                                                                                    ",
-        "face": "base"
-      }
-    ],
-    [
-      {
-        "col": 0,
-        "text": " ",
-        "face": "base"
-      },
-      {
-        "col": 1,
         "text": "[del]",
         "face": "link",
         "action": "attachment:0"
       },
       {
         "col": 6,
-        "text": " ",
+        "text": " img1: ",
         "face": "base"
       },
       {
-        "col": 7,
+        "col": 13,
         "text": "layout.png",
         "face": "link",
         "action": "scenario:link-media"
       },
       {
-        "col": 17,
+        "col": 23,
         "text": "  ",
         "face": "base"
       },
       {
-        "col": 19,
+        "col": 25,
         "text": "184.2 KB",
         "face": "muted"
       },
       {
-        "col": 27,
-        "text": "                                                                                                                                                                                                                                                                                                                                                                                     ",
+        "col": 33,
+        "text": "                                                                                                                                                                                                                                                                                                                                                                               ",
         "face": "base"
       }
     ],

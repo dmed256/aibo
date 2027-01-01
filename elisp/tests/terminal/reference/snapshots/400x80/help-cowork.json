@@ -137,7 +137,7 @@
       },
       {
         "col": 1,
-        "text": "C-c p s             ",
+        "text": "C-c l s             ",
         "face": "key"
       },
       {
@@ -171,7 +171,7 @@
       },
       {
         "col": 1,
-        "text": "C-c p n             ",
+        "text": "C-c l n             ",
         "face": "key"
       },
       {
@@ -188,7 +188,7 @@
       },
       {
         "col": 1,
-        "text": "C-c p l             ",
+        "text": "C-c l l             ",
         "face": "key"
       },
       {
@@ -205,7 +205,7 @@
       },
       {
         "col": 1,
-        "text": "C-c p p             ",
+        "text": "C-c l p             ",
         "face": "key"
       },
       {
@@ -222,7 +222,7 @@
       },
       {
         "col": 1,
-        "text": "C-c p h             ",
+        "text": "C-c l h             ",
         "face": "key"
       },
       {
