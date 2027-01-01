@@ -108,6 +108,9 @@ class ChatModel(TimestampMixin, BaseDBModel):
 
     location: orm.Mapped[LocationModel | None] = orm.relationship(lazy="selectin")
     project: orm.Mapped[ProjectModel | None] = orm.relationship(lazy="selectin")
+    summary_last_active_at: orm.Mapped[dt.datetime | None] = orm.query_expression(
+        expire_on_flush=False
+    )
     messages: orm.Mapped[list[ChatMessageModel]] = orm.relationship(
         back_populates="chat",
         cascade="all, delete-orphan",

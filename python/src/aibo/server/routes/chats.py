@@ -123,7 +123,7 @@ async def update_chat(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> schemas.ChatSummary:
-    chat = await workspace.get_chat(db, chat_id)
+    chat = await workspace.get_chat(db, chat_id, include_messages=False)
     if not chat:
         raise not_found("chat")
     if body.title is not None:
@@ -145,7 +145,7 @@ async def update_chat(
     }
     broadcast = await notify_title(db, title_event) if body.title is not None else False
     await db.commit()
-    refreshed = await workspace.get_chat(db, chat.id)
+    refreshed = await workspace.get_chat(db, chat.id, include_messages=False)
     if not refreshed:
         raise not_found("chat")
     response = schemas.ChatSummary.from_model(refreshed)
@@ -162,7 +162,7 @@ async def create_message(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> schemas.Message:
-    chat = await workspace.get_chat(db, chat_id)
+    chat = await workspace.get_chat(db, chat_id, include_messages=False)
     if not chat:
         raise not_found("chat")
     validate_paths(body.data.get("attachments", []))
@@ -189,13 +189,14 @@ async def update_chat_status(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> schemas.ChatSummary:
-    chat = await workspace.get_chat(db, chat_id)
+    chat = await workspace.get_chat(db, chat_id, include_messages=False)
     if not chat:
         raise not_found("chat")
     changed = chat.status != body.status
     await workspace.set_status(db, chat, body.status)
-    if changed or (body.reason and body.reason != workspace.chat_notice(chat)[0]):
-        notice = body.reason or workspace.chat_notice(chat)[0]
+    current_notice, _ = await workspace.query_chat_notice(db, chat)
+    if changed or (body.reason and body.reason != current_notice):
+        notice = body.reason or current_notice
         if notice:
             await workspace.append_message(
                 db,

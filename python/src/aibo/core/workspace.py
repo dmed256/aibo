@@ -12,7 +12,8 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import raiseload, selectinload, with_expression
+from sqlalchemy.orm.interfaces import ORMOption
 
 from aibo.common.runtime_files import ensure_project_readme, role_instructions
 from aibo.common.time import now_utc
@@ -170,13 +171,17 @@ async def refresh_context(db: AsyncSession, chat: ChatModel) -> str:
     elif chat.location and chat.kind != ChatKind.MANAGER:
         sections.append("Project: none")
     context = "\n\n".join(sections)
-    previous = next(
-        (
-            message.content
-            for message in reversed(chat.messages)
-            if message.data.get("event") == "chat_context"
-        ),
-        "",
+    previous = (
+        await db.scalar(
+            sa.select(ChatMessageModel.content)
+            .where(
+                ChatMessageModel.chat_id == chat.id,
+                ChatMessageModel.data["event"].as_string() == "chat_context",
+            )
+            .order_by(ChatMessageModel.created_at.desc(), ChatMessageModel.id.desc())
+            .limit(1)
+        )
+        or ""
     )
     if not context and previous:
         context = "No project or location assigned."
@@ -237,6 +242,9 @@ async def append_message(
 
 def last_active_at(chat: ChatModel) -> dt.datetime | None:
     """Latest user submission or final answer, not status or partial output."""
+    if "messages" in sa.inspect(chat).unloaded:
+        timestamp = chat.summary_last_active_at
+        return timestamp.replace(tzinfo=dt.timezone.utc) if timestamp else None
     timestamps = []
     for message in chat.messages:
         if message.kind == MessageKind.USER:
@@ -262,13 +270,13 @@ def last_active_at(chat: ChatModel) -> dt.datetime | None:
     )
 
 
-def chat_order(db: AsyncSession) -> tuple[sa.ColumnElement[Any], ...]:
-    """Match last_active_at in SQL so sorting precedes notification pagination."""
+def last_active_expression(db: AsyncSession) -> sa.ColumnElement[Any]:
+    """Compute activity without transferring message bodies or JSON to Python."""
     message = ChatMessageModel
     completed = message.data["completed_at"].as_string()
     # SQLite's CAST(... AS DATETIME) returns a year, not a timestamp.
     completed_time = (
-        sa.func.strftime("%Y-%m-%d %H:%M:%f", completed)
+        sa.func.replace(completed, "T", " ")
         if db.get_bind().dialect.name == "sqlite"
         else sa.cast(completed, sa.DateTime(timezone=True))
     )
@@ -286,24 +294,48 @@ def chat_order(db: AsyncSession) -> tuple[sa.ColumnElement[Any], ...]:
             sa.func.coalesce(completed_time, message.created_at),
         ),
     )
-    latest = (
+    return (
         sa.select(sa.func.max(timestamp))
-        .where(message.chat_id == ChatModel.id)
+        .where(
+            message.chat_id == ChatModel.id,
+            message.kind.in_([MessageKind.USER, MessageKind.ASSISTANT]),
+        )
         .correlate(ChatModel)
         .scalar_subquery()
     )
+
+
+def summary_options(db: AsyncSession) -> tuple[ORMOption, ...]:
+    return (
+        raiseload(ChatModel.messages),
+        with_expression(ChatModel.summary_last_active_at, last_active_expression(db)),
+    )
+
+
+def chat_order(db: AsyncSession) -> tuple[sa.ColumnElement[Any], ...]:
+    """Match last_active_at in SQL so sorting precedes chat pagination."""
     return (
         ChatModel.status.in_([ChatStatus.QUEUED, ChatStatus.RUNNING]).desc(),
-        sa.func.coalesce(latest, ChatModel.created_at).desc(),
+        sa.func.coalesce(last_active_expression(db), ChatModel.created_at).desc(),
     )
 
 
 async def get_chat(
-    db: AsyncSession, chat_id: UUID, *, include_shadow: bool = False
+    db: AsyncSession,
+    chat_id: UUID,
+    *,
+    include_shadow: bool = False,
+    include_messages: bool = True,
 ) -> ChatModel | None:
     query = (
         sa.select(ChatModel)
-        .options(selectinload(ChatModel.messages))
+        .options(
+            *(
+                [selectinload(ChatModel.messages)]
+                if include_messages
+                else summary_options(db)
+            )
+        )
         .execution_options(populate_existing=True)
         .where(ChatModel.id == chat_id)
     )
@@ -323,6 +355,7 @@ async def list_chats(
 ) -> list[ChatModel]:
     statement = (
         sa.select(ChatModel)
+        .options(*summary_options(db))
         .where(ChatModel.kind != ChatKind.SHADOW, ChatModel.archived_at.is_(None))
         .order_by(ChatModel.activity_at.desc(), ChatModel.id.desc())
         .offset(offset)
@@ -365,6 +398,7 @@ async def latest_bot(db: AsyncSession, number: int) -> ChatModel | None:
         ChatModel | None,
         await db.scalar(
             sa.select(ChatModel)
+            .options(*summary_options(db))
             .where(ChatModel.kind == ChatKind.BOT, ChatModel.bot_number == number)
             .order_by(ChatModel.created_at.desc())
             .limit(1)
@@ -428,6 +462,70 @@ def chat_notice(chat: ChatModel) -> tuple[str | None, UUID | None]:
             if isinstance(detail, str) and detail:
                 return f"The turn could not continue: {detail.rstrip('.')}.", message.id
     return defaults.get(status), None
+
+
+async def query_chat_notice(
+    db: AsyncSession, chat: ChatModel
+) -> tuple[str | None, UUID | None]:
+    """Read only notice fields since the latest user message, never tool payloads."""
+    if chat.status in {ChatStatus.QUEUED, ChatStatus.RUNNING, ChatStatus.COMPLETED}:
+        return None, None
+    message = ChatMessageModel
+    last_user = (
+        sa.select(sa.func.max(message.created_at))
+        .where(message.chat_id == chat.id, message.kind == MessageKind.USER)
+        .correlate(None)
+        .scalar_subquery()
+    )
+    rows = (
+        await db.execute(
+            sa.select(
+                message.id,
+                message.kind,
+                message.content,
+                message.data["event"].as_string().label("event"),
+                message.data["status"].as_string().label("status"),
+                message.data["turn"]["error"].label("error"),
+            )
+            .where(
+                message.chat_id == chat.id,
+                sa.or_(last_user.is_(None), message.created_at >= last_user),
+                sa.or_(
+                    message.kind == MessageKind.ERROR,
+                    message.data["event"]
+                    .as_string()
+                    .in_(
+                        [
+                            "location_changed",
+                            "status_changed",
+                            "location_unavailable",
+                            "turn_start_failed",
+                            "turn/completed",
+                        ]
+                    ),
+                ),
+            )
+            .order_by(message.created_at, message.id)
+        )
+    ).all()
+    return chat_notice(
+        ChatModel(
+            status=chat.status,
+            messages=[
+                ChatMessageModel(
+                    id=row.id,
+                    kind=row.kind,
+                    content=row.content,
+                    data={
+                        "event": row.event,
+                        "status": row.status,
+                        "turn": {"error": row.error},
+                    },
+                )
+                for row in rows
+            ],
+        )
+    )
 
 
 async def move_chat(

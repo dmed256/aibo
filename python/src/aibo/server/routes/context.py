@@ -4,7 +4,7 @@ from uuid import UUID
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import raiseload
 
 from aibo.bouncer.client import BouncerClient, BouncerError
 from aibo.common.runtime_files import ensure_project_readme
@@ -61,7 +61,7 @@ async def update_location(
         (
             await db.scalars(
                 sa.select(ChatModel)
-                .options(selectinload(ChatModel.messages))
+                .options(raiseload(ChatModel.messages))
                 .where(
                     ChatModel.location_id == location.id,
                     ChatModel.kind != workspace.ChatKind.MANAGER,

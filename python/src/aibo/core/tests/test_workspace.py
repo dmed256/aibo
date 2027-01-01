@@ -15,6 +15,7 @@ async def test_last_active(db: AsyncSession) -> None:
         db, chat, kind=workspace.MessageKind.USER, content="Request"
     )
     assert ChatSummary.from_model(chat).last_active_at == user.created_at
+
     final = await workspace.append_message(
         db,
         chat,
@@ -38,6 +39,54 @@ async def test_last_active(db: AsyncSession) -> None:
     assert ChatSummary.from_model(chat).last_active_at == completed_at
     user.created_at = completed_at + dt.timedelta(seconds=1)
     assert ChatSummary.from_model(chat).last_active_at == user.created_at
+
+
+async def test_summary_status_keeps_activity(db: AsyncSession) -> None:
+    chat = await workspace.create_chat(db, kind=workspace.ChatKind.BOT)
+    message = await workspace.append_message(
+        db, chat, kind=workspace.MessageKind.USER, content="Request"
+    )
+    chat_id, expected = chat.id, message.created_at
+    await db.commit()
+    db.expunge_all()
+    summary = await workspace.get_chat(db, chat_id, include_messages=False)
+    assert summary
+    await workspace.set_status(db, summary, workspace.ChatStatus.ERROR)
+    await db.commit()
+    assert ChatSummary.from_model(summary).last_active_at == expected
+
+
+async def test_notice_projection(db: AsyncSession) -> None:
+    chat = await workspace.create_chat(db, kind=workspace.ChatKind.BOT)
+    items: list[tuple[workspace.MessageKind, str, dict[str, object]]] = [
+        (workspace.MessageKind.ERROR, "Old error", {}),
+        (workspace.MessageKind.USER, "New request", {}),
+        (workspace.MessageKind.EVENT, "Moved", {"event": "location_changed"}),
+        (
+            workspace.MessageKind.EVENT,
+            "Failed",
+            {
+                "event": "turn/completed",
+                "turn": {
+                    "error": {"message": "Failed turn"},
+                    "items": ["large tool payload"],
+                },
+            },
+        ),
+        (
+            workspace.MessageKind.EVENT,
+            "Blocked",
+            {"event": "status_changed", "status": "blocked"},
+        ),
+    ]
+    for kind, content, data in items:
+        await workspace.append_message(db, chat, kind=kind, content=content, data=data)
+        for status in workspace.ChatStatus:
+            chat.status = status
+            await db.flush()
+            assert await workspace.query_chat_notice(db, chat) == workspace.chat_notice(
+                chat
+            )
 
 
 async def test_bot_numbers_wrap_and_resolve_latest(db: AsyncSession) -> None:
