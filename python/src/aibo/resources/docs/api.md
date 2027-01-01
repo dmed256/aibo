@@ -29,12 +29,21 @@ and response schemas.
 - `PATCH /api/chats/{id}/location` moves a chat and interrupts active work.
 - `PATCH /api/chats/{id}` updates its title, project assignment, or `pinned` boolean.
   Pinning again keeps the same position. Archiving removes the pin.
+- `POST /api/chats/{id}/pin/up` or `/pin/down` moves a pinned chat one slot
+  and returns the ordered pin rows. Moving past either end leaves the order
+  unchanged. Newly pinned chats go last.
 - `PATCH /api/chats/{id}/status` records a lifecycle transition. Exceptional
   states are `interrupted`, `cancelled`, `error`, and `blocked`; an optional
   `reason` supplies a concise notification and persisted event.
 - `POST /api/chats/{id}/submit` sends `text` and optional local `attachments`.
+  Direct clients can supply a stable `request_id` for a chat-local outbox:
+  the user message records `submission_state` (`sending`, `failed`, `sent`) and
+  `submission_error`. Retry failures with the same ID to reuse the saved message;
+  accepted IDs return the original turn, and in-flight IDs return 409. A lost
+  upstream response can leave delivery uncertain: inspect the chat before retrying.
   An optional `"combo": {"model": "<model-id>", "effort": "high"}` overrides
-  model settings for this submission without changing saved defaults.
+  model settings for this chat, including future submissions. Omit
+  `effort` to use the selected model's default reasoning effort.
   Missing working directories return 422 and record `blocked` before consuming
   the user message. Fix the location and retry. Each turn uses the location's
   current cwd, including when resuming an existing thread after a move.
@@ -50,6 +59,7 @@ and response schemas.
   new content. Manager context never substitutes for real image attachments.
 - `GET /api/notifications` returns pinned chats in pin order, separately from
   active, unread, and recent read sections.
+  `default_models` provides the manager and bot defaults for the composer.
   Unread/read sections sort by notification creation time, newest first;
   later activity in the source chat does not reorder an existing notification.
   `account_usage.remaining_percent` is the lowest remaining percentage across
@@ -59,6 +69,10 @@ and response schemas.
   be null when unavailable. Account limits are cached for up to 30 seconds;
   Codex account/rate-limit events invalidate the cache and refresh both clients.
 - `POST /api/notifications/{id}/read` marks one notification read.
+- Approvals appear in the transcript as events with `data.event = "approval"`.
+  Offer actions only for IDs in the chat's `pending_approval_ids`. Submit an
+  offered decision to `POST /api/approvals/{approval_id}` as `{"decision":"decline"}`,
+  for example. The request remains visible after a decision or expiration.
 
 Shadow chats are intentionally absent from every visible listing and notification
 response. Chat UUIDs are authoritative; bot numbers wrap and can repeat.
@@ -88,8 +102,18 @@ notifications. The final turn at goal completion or blockage does. Failed or
 interrupted turns still notify; chats without a native goal notify per completed
 turn. Eligibility is persisted with the completion event, so repair/replay does
 not turn intermediate history into new notifications after a goal ends.
+New notifications contain the turn's last assistant message or its failure/interruption
+message. Up to 40 words are kept in full; longer text shows the first 15 words,
+an ellipsis, and the last 15 words. They
+are generated locally without shadow chats or model calls. Existing notifications
+are preserved.
 
 ## Compact transcript reads (Emacs)
+
+Chat lists, sidebar notifications, and metadata updates use summary projections;
+they do not load message collections. Activity timestamps are aggregated in SQL.
+ORM transcript loading is opt-in; compact submits use targeted context/message
+lookups rather than hydrating past tool outputs.
 
 `GET /api/chats/{id}/history` returns a chat with the latest 60 user/final-assistant/error
 messages. Assistant `commentary`, tools, events and system context become consecutive
@@ -99,9 +123,10 @@ excluded, as in full transcript reads. Legacy assistant items without a phase re
 visible. `older_before` is a message UUID cursor for the next history page (`?before=…`).
 `history_version` prevents delayed snapshots replacing newer state in Emacs.
 
-`GET /api/chats/{id}/details?first=…&last=…` loads at most 30 stored messages in that
-inclusive range; `next_after` supplies the exclusive `after` cursor for more. Cursors
-are scoped to the chat. These reads never alter the durable transcript. The original
+`GET /api/chats/{id}/details?first=…&last=…` loads the newest 30 stored messages in that
+inclusive range, newest first; `next_before` supplies the exclusive `before` cursor
+for older details. Cursors are scoped to the chat. These reads never alter the
+durable transcript. The original
 `GET /api/chats/{id}` remains the full transcript API.
 
 `POST /api/chats/{id}/submit?compact=true` returns the compact chat acknowledgement.

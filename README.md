@@ -46,18 +46,34 @@ Add to your `.emacs` or emacs config:
 
 Start up with `C-M-h` to open up aibo
 
-By default Emacs uses the server's model settings. To select from numbered
-presets, set `aibo:model-combos` in your Emacs config to a list of model and
+By default Emacs uses the server's model settings. `M-x aibo:model-select`
+loads available models; choose 0 to return to server defaults. Model choices
+are saved for this chat on submission. For custom numbered
+model/effort presets, set `aibo:model-combos` in your Emacs config to a list of model and
 effort pairs, e.g. `(setq aibo:model-combos '(("model-a" "high") ("model-b" "medium")))`.
 The first preset (0) is selected automatically.
+
+Optional machine-specific defaults live in `~/.cache/aibo/model-defaults.toml`
+(under `AIBO_CACHE_DIR` if set). Restart the server after editing. Saved title
+settings take precedence. When selecting a model without an explicit service
+tier, the first matching model suffix wins.
+
+```toml
+title_model = "example-title-model"
+
+[service_tiers]
+"-fast" = "priority"
+"-standard" = "default"
+```
 
 ## Emacs
 
 | Keybinding | Action |
 | --- | --- |
 | `C-M-h` | Open the workspace or return home |
+| `M-x aibo:browser` | Open the current page or chat in the web client |
 | `M-/` | Focus input, repeat to toggle the active chat and a new manager draft |
-| `M-x aibo:model-select` | Enter a preset number and press RET to change models for this chat only during this Emacs session |
+| `M-x aibo:model-select` | Select an available model or configured preset for this chat |
 | `M-x aibo:set-goal` | Use the user message at or before point, or the latest user message from input. Sending never creates a goal. |
 | `M-x aibo:stop-goal` | Clear the current chat's goal |
 | `M-x aibo:dictation` | Record via Windows (WSL); C-g sends the clip to ChatGPT using your Codex login and inserts the transcript without submitting the draft |
@@ -69,11 +85,15 @@ The first preset (0) is selected automatically.
 | `M-m` | Toggle raw/pretty rendering for the message at point |
 | `M-x aibo:pin-chat` / `M-x aibo:unpin-chat` | Pin or unpin the current chat or sidebar row |
 | `C-c p 0` … `9`, then `A` … `Z` | Open a pinned chat in pin order |
+| `M-↑` / `M-↓` | Move the current chat, input target, or pinned sidebar row up or down one slot |
 | `C-c n 0` … `9`, then `a` … `z`, `A` … `Z` | Open an active chat or notification, numbered independently |
-| `C-c p s` | Search conversations |
-| `C-c p a` | Review pending approvals |
-| `C-c p h` | Show contextual help |
-| `C-c p c` | Open customization |
+| `C-c l n` | Focus notifications |
+| `C-c l l` | Open locations |
+| `C-c l p` | Open projects |
+| `C-c l s` | Search conversations |
+| `TAB` / `RET` | Move to an action and confirm an approval in the conversation |
+| `C-c l h` | Show contextual help |
+| `C-c l c` | Open customization |
 
 Press `RET` on a file link to open text files as ordinary Emacs buffers. HTML, PDFs, images, videos, and binaries open with macOS `open`
 
@@ -97,12 +117,12 @@ server startup and whenever role instructions are loaded; local edits are overwr
 | --- | --- |
 | `m.md` | Coordination and delegation |
 | `b.md` | How a worker carries out its task |
-| `sb.md` | How outcomes are summarized |
+| `sb.md` | Legacy shadow-bot instructions |
 | `aibo/api.md` | API guide used by the assistants |
 
 Note that their numbers are convenient labels and eventually repeat (`[0,255]` inclusive range) to help with referencing to chats by shortnames (e.g. "can you check why b3 crashed?")
 
-Hidden shadow bots (`sb`) summarize finished work for notifications, and separate short-lived Codex threads generate titles, neither clutters your conversation search
+Notifications use the last assistant message (or failure message), kept whole through 40 words, otherwise showing the first and last 15 words; no summarization model call is made. Separate short-lived Codex threads still generate titles without cluttering conversation search.
 
 Each project expects a `README.md` in `~/.cache/aibo/projects/{project_name}/README.md` for `m#` and `b#` to have context, just ask `m` to update/create one for you
 
@@ -110,7 +130,7 @@ Each project expects a `README.md` in `~/.cache/aibo/projects/{project_name}/REA
 
 | Client | Open customization |
 | --- | --- |
-| emacs | `C-c p c` |
+| emacs | `C-c l c` |
 | web | `Ctrl+K` / `Cmd+K`, then choose Customization |
 
 ## Deployment and configuration
