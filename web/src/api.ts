@@ -2,6 +2,7 @@ import type {
   Attachment,
   Chat,
   ChatKind,
+  ChatRow,
   ChatSummary,
   CodexModel,
   Location,
@@ -77,15 +78,22 @@ export const api = {
     location_id?: string;
     project_id?: string;
   }) => request<Chat>("/chats", { method: "POST", body: JSON.stringify(body) }),
-  submit: (id: string, text: string, attachments: string[]) =>
-    request(`/chats/${id}/submit`, {
+  submit: (
+    id: string,
+    text: string,
+    attachments: string[],
+    requestId?: string,
+  ) =>
+    request<{ chat: Chat; turn_id: string }>(`/chats/${id}/submit`, {
       method: "POST",
-      body: JSON.stringify({ text, attachments }),
+      body: JSON.stringify({ text, attachments, request_id: requestId }),
     }),
   locations: () => request<Location[]>("/locations"),
   projects: (archived = false) =>
     request<Project[]>(`/projects${archived ? "?archived=true" : ""}`),
   sidebar: () => request<SidebarData>("/notifications"),
+  movePin: (id: string, direction: "up" | "down") =>
+    request<ChatRow[]>(`/chats/${id}/pin/${direction}`, { method: "POST" }),
   readNotification: (id: string) =>
     request(`/notifications/${id}/read`, { method: "POST" }),
   readChatNotifications: (id: string) =>

@@ -3,12 +3,13 @@ import ReactMarkdown from "react-markdown";
 import { FiChevronRight } from "react-icons/fi";
 import ImageGallery from "../components/ImageGallery";
 import { Badge } from "../components/Badge";
+import { ApprovalActions } from "../components/ApprovalActions";
 import { MessageEvent } from "../components/MessageEvent";
 import { CodeBlock } from "../components/CodeBlock";
 import { ChatLink } from "../components/ChatLink";
 import { markdownUrl } from "../markdownLinks";
 import { CopyButton } from "../components/CopyButton";
-import type { Chat, ChatSummary, Message } from "../types";
+import type { Approval, Chat, ChatSummary, Message } from "../types";
 import { relativeTime } from "../utils";
 import { publicChat } from "../state/workspace";
 import {
@@ -18,6 +19,13 @@ import {
   eventText,
   messageId,
 } from "./messageDetails";
+
+function visible(message: Message) {
+  return (
+    ["user", "assistant", "error"].includes(message.kind) ||
+    (message.kind === "event" && message.data?.event === "approval")
+  );
+}
 
 function routineTurn(message: Message) {
   const turn = message.data?.turn as { status?: string } | undefined;
@@ -33,26 +41,35 @@ function routineTurn(message: Message) {
 function MessageView({
   message,
   chat,
+  onResend,
 }: {
   message: Message;
   chat: ChatSummary;
+  onResend?: (message: Message) => void;
 }) {
-  const internal = !["user", "assistant", "error"].includes(message.kind);
+  const internal = !visible(message);
   const details = internal ? eventDetails(message) : undefined;
   const role = internal
     ? "internal"
-    : message.kind === "assistant"
-      ? chat.kind
-      : message.kind;
+    : message.kind === "event"
+      ? "approval"
+      : message.kind === "assistant"
+        ? chat.kind
+        : message.kind;
+  const sending = message.data?.submission_state === "sending";
+  const failed = message.data?.submission_state === "failed";
   return (
-    <article className={`message ${role}`}>
+    <article
+      className={`message ${role}${sending ? " sending" : failed ? " send-failed" : ""}`}
+      aria-busy={sending}
+    >
       <div className="message-label">
         {internal ? (
           <span className="badge internal">
             {(details?.label ?? message.kind).toLowerCase()}
           </span>
-        ) : ["user", "error"].includes(message.kind) ? (
-          <span className={`badge ${message.kind}`}>{message.kind}</span>
+        ) : message.kind !== "assistant" ? (
+          <span className={`badge ${role}`}>{role}</span>
         ) : (
           <Badge chat={chat} />
         )}
@@ -67,7 +84,15 @@ function MessageView({
         />
       </div>
       <div className="message-content">
-        {details ? (
+        {role === "user" && (
+          <ImageGallery numbered images={message.attachments ?? []} />
+        )}
+        {role === "approval" ? (
+          <>
+            <pre>{message.content}</pre>
+            <ApprovalActions approval={message.data as Approval} chat={chat} />
+          </>
+        ) : details ? (
           <MessageEvent details={details} />
         ) : (
           <ReactMarkdown
@@ -100,18 +125,46 @@ function MessageView({
             {message.content}
           </ReactMarkdown>
         )}
-        <ImageGallery images={message.attachments ?? []} />
+        {role !== "user" && <ImageGallery images={message.attachments ?? []} />}
+        {failed && (
+          <div className="send-status">
+            <p>
+              {typeof message.data?.submission_error === "string"
+                ? message.data.submission_error
+                : "Could not send message"}
+            </p>
+            {onResend && (
+              <button onClick={() => onResend(message)}>
+                [resend message]
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </article>
   );
 }
 
-export function ChatView({ chat }: { chat: Chat }) {
-  return publicChat(chat) ? <ChatMessages key={chat.id} chat={chat} /> : null;
+export function ChatView({
+  chat,
+  onResend,
+}: {
+  chat: Chat;
+  onResend?: (message: Message) => void;
+}) {
+  return publicChat(chat) ? (
+    <ChatMessages key={chat.id} chat={chat} onResend={onResend} />
+  ) : null;
 }
 
 const ChatMessages = memo(
-  function ChatMessages({ chat }: { chat: Chat }) {
+  function ChatMessages({
+    chat,
+    onResend,
+  }: {
+    chat: Chat;
+    onResend?: (message: Message) => void;
+  }) {
     // Keep expansion by item, not a group's changing position/first message.
     const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
     const groups: Message[][] = [];
@@ -125,12 +178,7 @@ const ChatMessages = memo(
     )) {
       if (routineTurn(message)) continue;
       const previous = groups.at(-1);
-      const hidden = !["user", "assistant", "error"].includes(message.kind);
-      if (
-        hidden &&
-        previous &&
-        !["user", "assistant", "error"].includes(previous[0]!.kind)
-      )
+      if (!visible(message) && previous && !visible(previous[0]!))
         previous.push(message);
       else groups.push([message]);
     }
@@ -138,8 +186,15 @@ const ChatMessages = memo(
       <div className="messages">
         {groups.map((messages) => {
           const first = messages[0]!;
-          if (["user", "assistant", "error"].includes(first.kind))
-            return <MessageView key={first.id} message={first} chat={chat} />;
+          if (visible(first))
+            return (
+              <MessageView
+                key={first.id}
+                message={first}
+                chat={chat}
+                onResend={onResend}
+              />
+            );
           return (
             <details
               className="hidden-messages"
@@ -181,11 +236,13 @@ const ChatMessages = memo(
     );
   },
   (previous, next) =>
+    previous.onResend === next.onResend &&
     previous.chat.messages === next.chat.messages &&
     previous.chat.notice === next.chat.notice &&
     previous.chat.notice_message_id === next.chat.notice_message_id &&
     previous.chat.status === next.chat.status &&
     previous.chat.active === next.chat.active &&
+    previous.chat.pending_approval_ids === next.chat.pending_approval_ids &&
     previous.chat.kind === next.chat.kind &&
     previous.chat.label === next.chat.label &&
     previous.chat.location === next.chat.location,

@@ -9,7 +9,6 @@ import {
   useSyncExternalStore,
 } from "react";
 import { AiboLinkContext } from "./markdownLinks";
-import { ApprovalPanel } from "./components/ApprovalPanel";
 import { Badge } from "./components/Badge";
 import { ChatMetadata } from "./components/ChatMetadata";
 import CommandPalette from "./components/CommandPalette";
@@ -145,17 +144,13 @@ export default function App() {
   const sidebarOpen = useCallback(
     (item: SidebarItem) => {
       void workspace
-        .open("chat" in item ? item.chat.id : item.id, true)
+        .open("chat" in item ? item.chat.id : item.id)
         .catch(report);
     },
     [workspace, report],
   );
 
-  const { connected, approvals } = useWorkspaceEvents(
-    workspace,
-    viewedChatId,
-    report,
-  );
+  const { connected } = useWorkspaceEvents(workspace, viewedChatId, report);
 
   useReadingPosition(
     content,
@@ -177,18 +172,8 @@ export default function App() {
       ?.focus({ preventScroll: true });
   }, [workspace]);
   const submit = useCallback(() => {
-    void workspace
-      .submit()
-      .then((result) => {
-        if (result)
-          notify(
-            result.cleared
-              ? `Message sent to ${result.label}`
-              : `Previous message sent to ${result.label} · current draft preserved`,
-          );
-      })
-      .catch(report);
-  }, [workspace, notify, report]);
+    void workspace.submit().catch(report);
+  }, [workspace, report]);
 
   const { attachClipboard, paste } = useAttachments(workspace, report);
 
@@ -262,6 +247,9 @@ export default function App() {
           currentId={state.current?.id ?? null}
           connected={connected}
           onOpen={sidebarOpen}
+          onMovePin={(id, direction) => {
+            void workspace.movePin(id, direction).catch(report);
+          }}
         />
         <main className="workspace">
           <header className="workspace-header">
@@ -317,9 +305,6 @@ export default function App() {
               />
             )}
           </header>
-          {approvals.length > 0 && (
-            <ApprovalPanel approvals={approvals} report={report} />
-          )}
           <section
             ref={content}
             id="content"
@@ -367,7 +352,13 @@ export default function App() {
                       void workspace.openAiboLink(url).catch(report);
                     }}
                   >
-                    <ChatView key={state.current.id} chat={state.current} />
+                    <ChatView
+                      key={state.current.id}
+                      chat={workspace.displayChat(state.current)}
+                      onResend={(message) => {
+                        void workspace.resend(state.current!, message);
+                      }}
+                    />
                   </AiboLinkContext.Provider>
                 )}
                 {state.page === "help" && <Help />}

@@ -11,11 +11,10 @@ export interface Project {
   archived_at: string | null;
 }
 
-export interface Approval {
-  id: string;
-  label: string;
-  title: string;
-  details: string;
+export interface Approval extends Record<string, unknown> {
+  event: "approval";
+  approval_id: string;
+  decision?: string;
   choices: Record<string, string>;
 }
 
@@ -30,15 +29,21 @@ export type ChatStatus =
   | "blocked"
   | "error";
 
-export interface ChatSummary {
+export interface ChatRow {
   id: string;
   kind: ChatKind;
   label: string;
-  bot_number: number | null;
-  manager_number?: number | null;
   title: string;
   status: ChatStatus;
   active: boolean;
+  pending_approval_ids?: string[];
+  location: Location | null;
+  project: Project | null;
+}
+
+export interface ChatSummary extends ChatRow {
+  bot_number: number | null;
+  manager_number?: number | null;
   codex_thread_id: string | null;
   active_turn_id: string | null;
   goal_enabled?: boolean;
@@ -57,8 +62,6 @@ export interface ChatSummary {
   tokens_used?: number;
   elapsed_seconds?: number;
   running_since?: string | null;
-  location: Location | null;
-  project: Project | null;
   activity_at: string;
   last_active_at: string | null;
   created_at: string;
@@ -88,6 +91,7 @@ export interface Notification {
 }
 
 export interface SidebarData {
+  pinned: ChatRow[];
   active: ChatSummary[];
   unread: Notification[];
   read: Notification[];
@@ -105,7 +109,7 @@ export interface Attachment {
   url: string;
 }
 
-export type SidebarItem = ChatSummary | Notification;
+export type SidebarItem = ChatRow | Notification;
 export interface ModelSettings {
   manager_model: string | null;
   bot_model: string | null;

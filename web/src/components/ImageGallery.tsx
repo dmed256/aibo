@@ -85,9 +85,11 @@ function ImageViewer({
 export default function ImageGallery({
   images,
   onRemove,
+  numbered = false,
 }: {
   images: PreviewImage[];
   onRemove?: (index: number) => void;
+  numbered?: boolean;
 }) {
   const [viewing, setViewing] = useState<string | null>(null);
   const index = images.findIndex((image) => image.url === viewing);
@@ -103,6 +105,7 @@ export default function ImageGallery({
             onClick={() => setViewing(image.url)}
           >
             <img src={image.url} alt={image.name} loading="lazy" />
+            {numbered && <span className="image-label">img{index + 1}</span>}
           </button>
           {onRemove && (
             <button

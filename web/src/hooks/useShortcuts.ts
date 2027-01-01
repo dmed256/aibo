@@ -2,7 +2,7 @@ import { type RefObject, useEffect } from "react";
 import type { Page, SidebarItem } from "../types";
 import { recent, type Workspace } from "../state/workspace";
 
-import { notificationKeys, visibleRead } from "../notifications";
+import { notificationKeys, pinKeys, visibleRead } from "../notifications";
 
 interface Shortcuts {
   workspace: Workspace;
@@ -73,7 +73,7 @@ export function useShortcuts({
       const state = workspace.getSnapshot();
       if (chord === "C-c") {
         event.preventDefault();
-        if (["b", "n", "p"].includes(key)) chord = `C-c ${key}`;
+        if (["b", "n", "p", "l"].includes(key)) chord = `C-c ${key}`;
         else {
           reset();
           if (event.ctrlKey && key === "i") void attachClipboard();
@@ -95,6 +95,9 @@ export function useShortcuts({
           ][notificationKeys.indexOf(event.key)];
           if (item) sidebarOpen(item);
         } else if (command === "C-c p") {
+          const pin = state.sidebar.pinned[pinKeys.indexOf(event.key)];
+          if (pin) sidebarOpen(pin);
+        } else if (command === "C-c l") {
           const pages: Record<string, Page> = {
             h: "help",
             s: "search",

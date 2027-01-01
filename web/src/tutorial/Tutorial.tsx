@@ -42,7 +42,7 @@ const lessons: {
     title: "Find a chat",
     purpose: "Search by label or title to return to older work.",
     instruction:
-      "C-c p s opens search. Select a result and press RET. “Show 50 more” loads the next page.",
+      "C-c l s opens search. Select a result and press RET. “Show 50 more” loads the next page.",
     frame: "search-more",
   },
   {

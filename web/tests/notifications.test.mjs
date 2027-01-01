@@ -1,0 +1,54 @@
+import { test, expect, mock } from "bun:test";
+import { watchChatNotifications } from "../src/notifications";
+
+test("viewing reads immediately, every 30 seconds, and stops when hidden or closed", () => {
+  const browser = new EventTarget();
+  const page = new EventTarget();
+  let focused = true;
+  page.visibilityState = "visible";
+  page.hasFocus = () => focused;
+  const timers = new Map();
+  let nextTimer = 0;
+  browser.setInterval = (callback, delay) => {
+    expect(delay).toBe(30_000);
+    timers.set(++nextTimer, callback);
+    return nextTimer;
+  };
+  browser.clearInterval = (id) => timers.delete(id);
+  const tick = () => [...timers.values()].forEach((callback) => callback());
+  const first = mock();
+  const stop = watchChatNotifications(first, browser, page);
+  expect(first).toHaveBeenCalledTimes(1);
+  tick();
+  tick();
+  expect(first).toHaveBeenCalledTimes(3);
+  focused = false;
+  browser.dispatchEvent(new Event("blur"));
+  tick();
+  expect(first).toHaveBeenCalledTimes(3);
+  focused = true;
+  browser.dispatchEvent(new Event("focus"));
+  page.dispatchEvent(new Event("visibilitychange"));
+  expect(first).toHaveBeenCalledTimes(4);
+  expect(timers.size).toBe(1);
+  page.visibilityState = "hidden";
+  page.dispatchEvent(new Event("visibilitychange"));
+  tick();
+  expect(first).toHaveBeenCalledTimes(4);
+  stop();
+
+  const second = mock();
+  const stopSecond = watchChatNotifications(second, browser, page);
+  expect(second).not.toHaveBeenCalled();
+  page.visibilityState = "visible";
+  page.dispatchEvent(new Event("visibilitychange"));
+  expect(second).toHaveBeenCalledTimes(1);
+  tick();
+  expect(second).toHaveBeenCalledTimes(2);
+  stopSecond();
+  browser.dispatchEvent(new Event("focus"));
+  tick();
+  expect(second).toHaveBeenCalledTimes(2);
+  expect(first).toHaveBeenCalledTimes(4);
+  expect(timers.size).toBe(0);
+});

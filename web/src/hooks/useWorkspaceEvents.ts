@@ -1,40 +1,24 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { Approval } from "../types";
+import { watchChatNotifications } from "../notifications";
 import type { Workspace } from "../state/workspace";
+import type { ChatRow } from "../types";
 
 export function useWorkspaceEvents(
   workspace: Workspace,
   viewedChatId: string | null | undefined,
   report: (error: unknown) => void,
 ) {
-  const [approvals, setApprovals] = useState<Approval[]>([]);
   const [connected, setConnected] = useState(false);
   useEffect(() => {
     const id = viewedChatId;
     if (!id) return;
-    let timer: number | undefined;
-    const schedule = () => {
-      window.clearInterval(timer);
-      if (document.visibilityState !== "visible" || !document.hasFocus())
-        return;
-      timer = window.setInterval(() => {
-        void api
-          .readChatNotifications(id)
-          .then(() => workspace.refresh())
-          .catch(report);
-      }, 15_000);
-    };
-    schedule();
-    document.addEventListener("visibilitychange", schedule);
-    window.addEventListener("focus", schedule);
-    window.addEventListener("blur", schedule);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", schedule);
-      window.removeEventListener("focus", schedule);
-      window.removeEventListener("blur", schedule);
-    };
+    return watchChatNotifications(() => {
+      void api
+        .readChatNotifications(id)
+        .then(() => workspace.refresh())
+        .catch(report);
+    });
   }, [viewedChatId, workspace, report]);
 
   useEffect(() => {
@@ -59,11 +43,11 @@ export function useWorkspaceEvents(
         if (!current()) return;
         try {
           const event = JSON.parse(String(message.data)) as {
-            kind: string;
-            approvals?: Approval[];
+            kind?: string;
+            pinned?: ChatRow[];
           };
-          if (event.kind === "approvals" && Array.isArray(event.approvals)) {
-            setApprovals(event.approvals);
+          if (event?.kind === "pins_reordered" && Array.isArray(event.pinned)) {
+            workspace.updatePins(event.pinned);
             return;
           }
           if (workspace.titleEvent(event)) {
@@ -81,7 +65,6 @@ export function useWorkspaceEvents(
       next.addEventListener("close", () => {
         if (current()) {
           setConnected(false);
-          setApprovals([]);
           reconnect = window.setTimeout(connect, 1000);
         }
       });
@@ -98,5 +81,5 @@ export function useWorkspaceEvents(
     };
   }, [workspace]);
 
-  return { connected, approvals };
+  return { connected };
 }

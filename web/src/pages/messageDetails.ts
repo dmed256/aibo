@@ -64,7 +64,8 @@ function fileDiff(diff: string, kind: string): string {
 
 export function eventDetails(message: Message): EventDetails | undefined {
   const item = record(message.data.item);
-  switch (item.type ?? message.content) {
+  const type = item.type ?? message.content;
+  switch (type) {
     case "commandExecution":
       return {
         label: "exec",
@@ -82,6 +83,14 @@ export function eventDetails(message: Message): EventDetails | undefined {
       };
     case "reasoning":
       return { label: "reasoning" };
+    case "imageView":
+    case "imageGeneration":
+      return {
+        label: "image",
+        body:
+          text(type === "imageGeneration" ? item.savedPath : item.path) ??
+          "Image path unavailable",
+      };
     case "mcpToolCall":
       return { label: "mcp", status: text(item.status), mcp: mcpDetails(item) };
     case "fileChange":

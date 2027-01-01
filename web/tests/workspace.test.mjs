@@ -247,7 +247,8 @@ test("home groups go beyond recent cache and filter shadow records", async () =>
         : [{ id: "old-project", name: "old", description: "older work" }],
     ),
     sidebar: mock(async () => ({
-      active: [shadow, chat(2)],
+      pinned: [shadow, chat(1)],
+      active: [shadow, chat(1), chat(2)],
       unread: [{ id: "private", chat: shadow }],
       read: [],
       read_count: 0,
@@ -261,6 +262,7 @@ test("home groups go beyond recent cache and filter shadow records", async () =>
   expect(state.groups["old-project"][0].id).toBe("bot-500");
   expect(state.groups[""][0].id).toBe("bot-501");
   expect(state.chats).toHaveLength(100);
+  expect(state.sidebar.pinned).toEqual([chat(1)]);
   expect(state.sidebar.active).toEqual([chat(2)]);
   expect(state.sidebar.unread).toEqual([]);
   expect(state.text).toBe("  keep this draft\n");
@@ -312,28 +314,38 @@ test("old chat loads and refreshes cannot undo newer navigation", async () => {
   expect(workspace.getSnapshot().current).toBeNull();
 });
 
-test("submit preserves literal text, rejects duplicates and keeps a newer draft", async () => {
-  const gate = deferred();
-  const source = client({ submit: mock(() => gate.promise) });
+test("sending clears the composer and other chats remain usable", async () => {
+  const gates = [deferred(), deferred()];
+  const source = client({
+    submit: mock(() => gates[source.submit.mock.calls.length - 1].promise),
+  });
   const workspace = new Workspace(source);
   workspace.target(chat(1));
-  workspace.edit("  literal request\n\n");
+  workspace.edit("  first message\n");
   workspace.attach([attachment]);
-  const send = workspace.submit();
+  const first = workspace.submit();
+  expect(workspace.getSnapshot().text).toBe("");
+  expect(workspace.getSnapshot().attachments).toEqual([]);
+  expect(workspace.displayChat(chat(1)).messages[0].data.submission_state).toBe(
+    "sending",
+  );
+  workspace.edit("Next message");
   expect(await workspace.submit()).toBeNull();
-  workspace.edit("new draft");
   workspace.target(chat(2));
-  gate.resolve({});
-  expect(await send).toEqual({ label: "b1", cleared: false });
-  expect(source.submit.mock.calls).toEqual([
-    ["bot-1", "  literal request\n\n", ["/tmp/image.png"]],
+  const second = workspace.submit();
+  expect(source.submit.mock.calls.map((call) => call[0])).toEqual([
+    "bot-1",
+    "bot-2",
   ]);
+  workspace.edit("new draft");
+  gates[0].resolve({});
+  gates[1].resolve({});
+  await Promise.all([first, second]);
   expect(workspace.getSnapshot().text).toBe("new draft");
-  expect(workspace.getSnapshot().attachments).toEqual([attachment]);
   expect(workspace.getSnapshot().target.id).toBe("bot-2");
 });
 
-test("failed image-only submission retries the same created manager", async () => {
+test("failed sends stay in the original chat and retry the same identity", async () => {
   const source = client({
     submit: mock(async () => {
       throw new Error("offline");
@@ -341,16 +353,40 @@ test("failed image-only submission retries the same created manager", async () =
   });
   const workspace = new Workspace(source);
   workspace.attach([attachment]);
-  await expect(workspace.submit()).rejects.toThrow("offline");
-  expect(workspace.getSnapshot().attachments).toEqual([attachment]);
-  expect(workspace.getSnapshot().target.id).toBe("manager-0");
-  source.submit = mock(async () => ({}));
-  expect(await workspace.submit()).toEqual({ label: "m0", cleared: true });
-  expect(source.createChat).toHaveBeenCalledTimes(1);
-  expect(source.submit.mock.calls).toEqual([
-    ["manager-0", "", ["/tmp/image.png"]],
-  ]);
+  await workspace.submit();
   expect(workspace.getSnapshot().attachments).toEqual([]);
+  const destination = workspace.getSnapshot().target;
+  const failed = workspace.displayChat({ ...destination, messages: [] })
+    .messages[0];
+  expect(failed.data.submission_state).toBe("failed");
+  const originalCall = source.submit.mock.calls[0];
+  workspace.target(chat(2));
+  workspace.edit("New draft");
+  source.submit = mock(async () => ({}));
+  await workspace.resend(destination, failed);
+  expect(source.submit.mock.calls[0]).toEqual(originalCall);
+  expect(source.createChat).toHaveBeenCalledTimes(1);
+  expect(workspace.getSnapshot().target.id).toBe("bot-2");
+  expect(workspace.getSnapshot().text).toBe("New draft");
+});
+
+test("server message replaces optimistic copy without flicker or duplicates", async () => {
+  const gate = deferred();
+  const source = client({ submit: mock(() => gate.promise) });
+  const workspace = new Workspace(source);
+  workspace.target(chat(1));
+  workspace.edit("pending");
+  const send = workspace.submit();
+  const pending = workspace.displayChat(chat(1)).messages[0];
+  const stored = {
+    ...pending,
+    id: "server-id",
+    data: { ...pending.data, submission_state: "sent" },
+  };
+  const view = workspace.displayChat({ ...chat(1), messages: [stored] });
+  expect(view.messages).toEqual([stored]);
+  gate.resolve({});
+  await send;
 });
 
 test("new manager is a draft until send", async () => {
@@ -370,6 +406,24 @@ test("new manager is a draft until send", async () => {
   expect(source.createChat).toHaveBeenCalledTimes(1);
   expect(workspace.getSnapshot().page).toBe("projects");
   expect(source.submit.mock.calls[0][1]).toBe("retained");
+});
+
+test("rapid pin moves keep key order without loading chats", async () => {
+  const first = deferred();
+  const source = client({
+    movePin: mock(async (_id, direction) =>
+      direction === "up" ? first.promise : [chat(1), chat(2)],
+    ),
+  });
+  const workspace = new Workspace(source);
+  const up = workspace.movePin("bot-2", "up");
+  const down = workspace.movePin("bot-2", "down");
+  await flush();
+  expect(source.movePin).toHaveBeenCalledTimes(1);
+  first.resolve([chat(2), chat(1)]);
+  await Promise.all([up, down]);
+  expect(workspace.getSnapshot().sidebar.pinned).toEqual([chat(1), chat(2)]);
+  expect(source.chats).not.toHaveBeenCalled();
 });
 
 test("title events update caches without fetching or replacing messages", async () => {
@@ -414,6 +468,18 @@ test("title events update caches without fetching or replacing messages", async 
   await workspace.refresh();
   expect(workspace.getSnapshot().current.title).toBe("New title #aibo #ui");
   expect(workspace.titleEvent(null)).toBe(false);
+});
+
+test("image numbers follow paste order even if the second upload wins", async () => {
+  const workspace = new Workspace(client());
+  const first = deferred();
+  const second = { ...attachment, name: "second.png" };
+  const a = workspace.importAttachment(() => first.promise);
+  const b = workspace.importAttachment(async () => second);
+  await Promise.resolve();
+  first.resolve(attachment);
+  await Promise.all([a, b]);
+  expect(workspace.getSnapshot().attachments).toEqual([attachment, second]);
 });
 
 test("pending attachments cannot reappear after clear or be omitted by early submit", async () => {
@@ -520,16 +586,6 @@ test("project search keeps its filter through paging", async () => {
     { query: "sidebar", projectId: "project-1", offset: 0, limit: 51 },
     { query: "sidebar", projectId: "project-1", offset: 50, limit: 51 },
   ]);
-});
-
-test("notification entry reads its whole chat, including active entries", async () => {
-  const source = client();
-  const workspace = new Workspace(source);
-  await workspace.open("bot-0", true);
-  expect(source.readChatNotifications.mock.calls).toEqual([["bot-0"]]);
-  expect(source.readNotification).not.toHaveBeenCalled();
-  await workspace.open("bot-1");
-  expect(source.readChatNotifications).toHaveBeenCalledTimes(1);
 });
 
 test("deep links restore chats, archived projects, and search queries", async () => {

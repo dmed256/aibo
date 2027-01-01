@@ -112,7 +112,11 @@ export function Composer({
       </div>
       {uploading > 0 && <div className="empty">Adding attachment…</div>}
       <div className="attachments">
-        <ImageGallery images={attachments} onRemove={onDeleteAttachment} />
+        <ImageGallery
+          numbered
+          images={attachments}
+          onRemove={onDeleteAttachment}
+        />
       </div>
       <div className="compose-row">
         <div className="target">

@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { createElement as h } from "react";
 import { renderToStaticMarkup as render } from "react-dom/server";
 import { compactTokens } from "../src/utils";
-import { ApprovalPanel } from "../src/components/ApprovalPanel";
+import { StatusDot } from "../src/components/Badge";
 import { ChatMetadata } from "../src/components/ChatMetadata";
 import { Composer } from "../src/components/Composer";
 import { Sidebar } from "../src/components/Sidebar";
@@ -29,21 +29,31 @@ const chat = (kind, index) => ({
 });
 const noop = () => {};
 
-test("approvals show the chat, escaped command, and offered decisions", () => {
-  const approvals = [
-    {
-      id: "request",
-      label: "m0",
-      title: "Command",
-      details: "echo <script>",
-      choices: { decline: "Deny" },
-    },
+test("approval stays inline after a decision", () => {
+  const current = chat("manager", 0);
+  const data = {
+    event: "approval",
+    approval_id: "request",
+    choices: { decline: "Deny" },
+  };
+  current.pending_approval_ids = ["request"];
+  current.messages = [
+    { id: "m", kind: "event", content: "Command\necho <script>", data },
   ];
-  const html = render(h(ApprovalPanel, { approvals, report: noop }));
-  expect(html).toContain("m0 needs approval");
+  const html = render(h(ChatView, { chat: current }));
+  expect(render(h(StatusDot, { chat: current }))).toContain("waiting");
+  expect(html).toContain("message approval");
+  expect(html).not.toContain("hidden-messages");
   expect(html).toContain("echo &lt;script&gt;");
   expect(html).toContain("Deny");
   expect(html).not.toContain("Allow");
+  current.pending_approval_ids = [];
+  expect(render(h(ChatView, { chat: current }))).toContain("No longer pending");
+  data.decision = "decline";
+  const closed = render(h(ChatView, { chat: current }));
+  expect(closed).toContain("Decision: Deny");
+  expect(closed).not.toContain(">Deny</button>");
+  expect(closed).toContain("echo &lt;script&gt;");
 });
 
 test("MCP formats encoded JSON once and preserves non-JSON output", () => {
@@ -272,19 +282,48 @@ test("internal messages have type badges and omit turn markers", () => {
   expect(html).not.toContain("<pre>{");
 });
 
+test("sidebar prefers project over location", () => {
+  const bot = {
+    ...chat("bot", 18),
+    title: "sample1",
+    location: { name: "checkout" },
+    project: { name: "sample" },
+  };
+  const output = () =>
+    render(
+      h(Sidebar, {
+        data: { active: [bot], unread: [], read: [] },
+        currentId: null,
+        connected: true,
+        onOpen: noop,
+      }),
+    );
+  expect(output()).toContain('badge-location">sample</span>');
+  expect(output()).toContain('notification-title">sample1</span>');
+  expect(output()).not.toContain("checkout");
+  bot.project = null;
+  expect(output()).toContain('badge-location">checkout</span>');
+  expect(output()).toContain('notification-title">sample1</span>');
+});
+
 test("sidebar keeps entries beyond shortcut range and uses total read count", () => {
+  const pinned = Array.from({ length: 11 }, (_, i) => chat("bot", 100 + i));
   const active = Array.from({ length: 65 }, (_, i) => chat("bot", i));
   const html = render(
     h(Sidebar, {
-      data: { active, unread: [], read: [], read_count: 12 },
+      data: { pinned, active, unread: [], read: [], read_count: 12 },
       currentId: null,
       connected: true,
       onOpen: noop,
     }),
   );
-  expect(html.match(/class="notification active-notification"/g)).toHaveLength(
-    65,
+  const [pins, rest] = html.split("ACTIVE");
+  expect(pins).toContain("PINNED");
+  expect(pins).toContain('notification-key">A');
+  expect(rest.match(/class="notification active-notification"/g)).toHaveLength(
+    active.length,
   );
+  expect(rest).toContain('notification-key">0');
   expect(html).toContain('READ<span class="section-count">12</span>');
   expect(html).toContain('notification-key">z');
   expect(html).toContain('notification-key">A');
@@ -636,6 +675,54 @@ test("Markdown chat links keep labels and never expose the custom scheme to brow
   expect(html).toContain(">this chat</a>");
 });
 
+test("expanded messages follow transcript order", () => {
+  const messages = [
+    { id: "old", kind: "tool", content: "Older output", data: {} },
+    { id: "new", kind: "tool", content: "Newer output", data: {} },
+    { id: "answer", kind: "assistant", content: "Final answer", data: {} },
+  ];
+  const html = render(h(ChatView, { chat: { ...chat("bot", 0), messages } }));
+  expect(html.indexOf("Older output")).toBeLessThan(
+    html.indexOf("Newer output"),
+  );
+  expect(html.indexOf("Newer output")).toBeLessThan(
+    html.indexOf("Final answer"),
+  );
+  expect(messages.map((message) => message.id)).toEqual([
+    "old",
+    "new",
+    "answer",
+  ]);
+});
+
+test.each([
+  ["imageView", "path"],
+  ["imageGeneration", "savedPath"],
+])("%s shows the stored image in the gallery", (type, key) => {
+  const path = "/tmp/reference (1).png";
+  const url = "/api/messages/image/attachments/0";
+  const html = render(
+    h(ChatView, {
+      chat: {
+        ...chat("bot", 0),
+        messages: [
+          {
+            id: "image",
+            kind: "event",
+            content: type,
+            data: { item: { type, [key]: path } },
+            attachments: [{ path, name: "reference (1).png", size: 100, url }],
+          },
+        ],
+      },
+    }),
+  );
+  expect(html).toContain('aria-label="View reference (1).png"');
+  expect(html).toContain(`<img src="${url}"`);
+  expect(html).toContain(path);
+  expect(html).not.toContain(type);
+});
+
 test("progress stays inline before the final answer", () => {
   const html = render(
     h(ChatView, {
@@ -659,4 +746,23 @@ test("progress stays inline before the final answer", () => {
   expect(html.indexOf("Checking the layout.")).toBeLessThan(
     html.indexOf('class="hidden-messages"'),
   );
+});
+
+test("outbox states render inline", () => {
+  const conversation = chat("bot", 20);
+  for (const state of ["sending", "failed", "sent"]) {
+    conversation.messages = [
+      {
+        id: "outbox",
+        kind: "user",
+        content: "Send this",
+        data: { submission_state: state, submission_error: "offline" },
+      },
+    ];
+    const html = render(h(ChatView, { chat: conversation, onResend: noop }));
+    expect(html).not.toContain("Sending…");
+    expect(html.includes('aria-busy="true"')).toBe(state === "sending");
+    expect(html.includes("[resend message]")).toBe(state === "failed");
+    expect(html.includes("send-failed")).toBe(state === "failed");
+  }
 });

@@ -2,7 +2,7 @@ import type { Notification, SidebarData, SidebarItem } from "../types";
 import { relativeTime } from "../utils";
 import { publicChat } from "../state/workspace";
 import { chatPath, followLink } from "../routing";
-import { notificationKeys, visibleRead } from "../notifications";
+import { notificationKeys, pinKeys, visibleRead } from "../notifications";
 import { Badge } from "./Badge";
 
 function isNotification(item: SidebarItem): item is Notification {
@@ -14,11 +14,13 @@ export function Sidebar({
   currentId,
   connected,
   onOpen,
+  onMovePin,
 }: {
   data: SidebarData;
   currentId: string | null;
   connected: boolean;
   onOpen: (item: SidebarItem) => void;
+  onMovePin: (id: string, direction: "up" | "down") => void;
 }) {
   let index = 0;
   const section = (
@@ -34,11 +36,12 @@ export function Sidebar({
         {title}
         <span className="section-count">{count}</span>
       </div>
-      {items.map((item) => {
+      {items.map((item, position) => {
         const notification = isNotification(item);
         const chat = notification ? item.chat : item;
         if (!publicChat(chat)) return null;
-        const itemIndex = index++;
+        const pinned = title === "PINNED";
+        const shortcut = pinned ? pinKeys[position] : notificationKeys[index++];
         if (!notification)
           return (
             <a
@@ -46,17 +49,22 @@ export function Sidebar({
               className={`notification active-notification${currentId === chat.id ? " selected" : ""}`}
               key={item.id}
               onClick={(event) => followLink(event, () => onOpen(item))}
+              aria-keyshortcuts={
+                pinned ? "Alt+ArrowUp Alt+ArrowDown" : undefined
+              }
+              onKeyDown={(event) => {
+                if (!pinned || !event.altKey) return;
+                if (event.key !== "ArrowUp" && event.key !== "ArrowDown")
+                  return;
+                event.preventDefault();
+                onMovePin(item.id, event.key === "ArrowUp" ? "up" : "down");
+              }}
               title={chat.title}
             >
-              <span className="notification-key">
-                {notificationKeys[itemIndex] ?? ""}
-              </span>
+              <span className="notification-key">{shortcut}</span>
               <span className="active-notification-content">
-                <Badge chat={chat} />
-                <span className="notification-title">
-                  {chat.project && <>{chat.project.name} · </>}
-                  {chat.title}
-                </span>
+                <Badge chat={chat} contextName={chat.project?.name} />
+                <span className="notification-title">{chat.title}</span>
               </span>
             </a>
           );
@@ -67,16 +75,12 @@ export function Sidebar({
             key={item.id}
             onClick={(event) => followLink(event, () => onOpen(item))}
           >
-            <span className="notification-key">
-              {notificationKeys[itemIndex] ?? ""}
-            </span>
+            <span className="notification-key">{shortcut}</span>
             <span className="notification-text">
               <span className="notification-head">
                 <Badge chat={chat} />
                 <span className="notification-time">
-                  {relativeTime(
-                    notification ? item.created_at : chat.activity_at,
-                  )}
+                  {relativeTime(item.created_at)}
                 </span>
               </span>
               <span className="notification-title">{chat.title}</span>
@@ -116,6 +120,7 @@ export function Sidebar({
             Reconnecting…
           </p>
         )}
+        {!!data.pinned?.length && section("PINNED", data.pinned)}
         {section("ACTIVE", data.active)}
         {section("UNREAD", data.unread)}
         {section(
