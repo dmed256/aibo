@@ -46,6 +46,13 @@ async def notification_engine() -> AsyncIterator[AsyncEngine]:
         await admin.dispose()
 
 
+async def test_approval_history(notification_engine: AsyncEngine) -> None:
+    from aibo.core.tests.test_history import test_approval_replay
+
+    async with async_sessionmaker(notification_engine, expire_on_commit=False)() as db:
+        await test_approval_replay(db)
+
+
 async def test_titles_reach_both_workers(notification_engine: AsyncEngine) -> None:
     factory = async_sessionmaker(notification_engine, expire_on_commit=False)
     workers = [BouncerEvents("http://unused", EventHub()) for _ in range(2)]

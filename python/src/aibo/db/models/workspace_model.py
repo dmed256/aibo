@@ -65,6 +65,9 @@ class ChatModel(TimestampMixin, BaseDBModel):
     model_reasoning_effort: orm.Mapped[str | None] = orm.mapped_column(sa.String(200))
     model_service_tier: orm.Mapped[str | None] = orm.mapped_column(sa.String(32))
     active_turn_id: orm.Mapped[str | None] = orm.mapped_column(sa.String(100))
+    pending_approval_ids: orm.Mapped[list[str] | None] = orm.mapped_column(
+        sa.JSON(none_as_null=True)
+    )
     goal_enabled: orm.Mapped[bool] = orm.mapped_column(
         default=False, server_default=sa.false()
     )

@@ -88,6 +88,7 @@ class ChatRow(BaseModel):
     title: str
     status: ChatStatus
     active: bool
+    pending_approval_ids: list[str] = Field(default_factory=list)
     location: Location | None
     project: Project | None
 
@@ -101,6 +102,7 @@ class ChatRow(BaseModel):
             title=chat.title,
             status=status,
             active=status.active,
+            pending_approval_ids=chat.pending_approval_ids or [],
             location=(
                 Location.model_validate(chat.location)
                 if chat.location and chat.kind != ChatKind.MANAGER

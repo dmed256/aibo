@@ -110,10 +110,10 @@ async def get_details(
     chat_id: UUID,
     first: UUID,
     last: UUID,
-    after: UUID | None = None,
+    before: UUID | None = None,
     db: AsyncSession = Depends(get_db),
 ) -> history.Details:
-    return await history.details(db, chat_id, first, last, after)
+    return await history.details(db, chat_id, first, last, before)
 
 
 @router.patch("/chats/{chat_id}", response_model=schemas.ChatSummary)
@@ -176,6 +176,11 @@ async def create_message(
     if not chat:
         raise not_found("chat")
     validate_paths(body.data.get("attachments", []))
+    if (
+        body.kind == workspace.MessageKind.EVENT
+        and body.data.get("event") == "approval"
+    ):
+        raise HTTPException(422, "Only the bouncer may create approval requests")
     message = await workspace.append_message(
         db, chat, kind=body.kind, content=body.content, data=body.data
     )

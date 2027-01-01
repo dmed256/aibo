@@ -11,7 +11,7 @@ from uuid import UUID
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
-from sqlalchemy.orm import aliased, selectinload
+from sqlalchemy.orm import aliased, raiseload, selectinload
 from websockets.client import connect
 
 from aibo.bouncer.client import BouncerClient, BouncerError
@@ -33,6 +33,54 @@ def latest_completion(chat: ChatModel) -> ChatMessageModel | None:
         ),
         None,
     )
+
+
+async def sync_approvals(db: AsyncSession, approvals: list[dict[str, Any]]) -> None:
+    """Reconcile a complete bouncer snapshot, including removals and replays."""
+    by_thread: dict[str, list[dict[str, Any]]] = {}
+    for item in approvals:
+        by_thread.setdefault(item["thread_id"], []).append(item)
+        item["label"] = item["thread_id"]
+
+    chats = await db.scalars(
+        sa.select(ChatModel)
+        .options(raiseload("*"))
+        .where(
+            sa.or_(
+                ChatModel.pending_approval_ids.is_not(None),
+                ChatModel.codex_thread_id.in_(by_thread.keys()),
+            )
+        )
+        .order_by(ChatModel.id)
+        .with_for_update()
+    )
+    for chat in chats:
+        pending = by_thread.get(chat.codex_thread_id or "", [])
+        for item in pending:
+            item["label"] = workspace.chat_label(chat)
+            item["chat_id"] = str(chat.id)
+            key = "approval:" + item["id"]
+            if await db.scalar(
+                sa.select(ChatMessageModel.id).where(
+                    ChatMessageModel.chat_id == chat.id,
+                    ChatMessageModel.external_id == key,
+                )
+            ):
+                continue
+            await workspace.append_message(
+                db,
+                chat,
+                kind=workspace.MessageKind.EVENT,
+                content=f"{item['title']}\n{item['details']}",
+                data={
+                    "event": "approval",
+                    "approval_id": item["id"],
+                    "choices": item["choices"],
+                },
+                external_id=key,
+            )
+        chat.pending_approval_ids = [item["id"] for item in pending] or None
+    await db.commit()
 
 
 class EventHub:
@@ -382,24 +430,8 @@ class BouncerEvents:
         thread_id = params.get("threadId")
         if method == "aibo/approvals":
             approvals = params["approvals"]
-            if approvals:
-                async with get_session() as db:
-                    chats = await db.scalars(
-                        sa.select(ChatModel).where(
-                            ChatModel.codex_thread_id.in_(
-                                [item["thread_id"] for item in approvals]
-                            )
-                        )
-                    )
-                    labels = {
-                        chat.codex_thread_id: workspace.chat_label(chat)
-                        for chat in chats
-                    }
-                for item in approvals:
-                    if item["thread_id"] in labels:
-                        item["label"] = labels[item["thread_id"]]
-                    else:
-                        item["label"] = item["thread_id"]
+            async with get_session() as db:
+                await sync_approvals(db, approvals)
             return {"kind": "approvals", "approvals": approvals}
         if not method or not thread_id:
             return {"kind": "codex", "method": method, "params": params}

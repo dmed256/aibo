@@ -19,11 +19,14 @@ class History(schemas.Chat):
 
 class Details(schemas.BaseModel):
     messages: list[schemas.Message]
-    next_after: UUID | None = None
+    next_before: UUID | None = None
 
 
 def visible() -> sa.ColumnElement[bool]:
-    return M.kind.in_(["user", "assistant", "error"])
+    return sa.or_(
+        M.kind.in_(["user", "assistant", "error"]),
+        sa.and_(M.kind == "event", M.external_id.startswith("approval:")),
+    )
 
 
 def stored() -> sa.ColumnElement[bool]:
@@ -184,7 +187,7 @@ async def history(
 
 
 async def details(
-    db: AsyncSession, chat_id: UUID, first: UUID, last: UUID, after: UUID | None = None
+    db: AsyncSession, chat_id: UUID, first: UUID, last: UUID, before: UUID | None = None
 ) -> Details:
     public = await db.scalar(
         sa.select(ChatModel.id).where(
@@ -202,17 +205,20 @@ async def details(
         sa.tuple_(M.created_at, M.id) >= position(start),
         sa.tuple_(M.created_at, M.id) <= position(end),
     ]
-    if after:
-        cursor = await boundary(db, chat_id, after)
-        where.append(sa.tuple_(M.created_at, M.id) > position(cursor))
+    if before:
+        cursor = await boundary(db, chat_id, before)
+        where.append(sa.tuple_(M.created_at, M.id) < position(cursor))
     rows = list(
         (
             await db.scalars(
-                sa.select(M).where(*where).order_by(M.created_at, M.id).limit(31)
+                sa.select(M)
+                .where(*where)
+                .order_by(M.created_at.desc(), M.id.desc())
+                .limit(31)
             )
         ).all()
     )
     return Details(
         messages=[schemas.Message.model_validate(m) for m in rows[:30]],
-        next_after=rows[29].id if len(rows) > 30 else None,
+        next_before=rows[29].id if len(rows) > 30 else None,
     )

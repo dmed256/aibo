@@ -1,14 +1,17 @@
 from typing import Any
+from uuid import UUID
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, HTTPException, WebSocket, status
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.websockets import WebSocketDisconnect
 
 from aibo.bouncer.approvals import ApprovalDecision
 from aibo.bouncer.client import BouncerClient, BouncerError
+from aibo.common.time import now_utc
 from aibo.common.websocket import forward_events
 from aibo.db.client import get_db
+from aibo.db.models import ChatMessageModel, ChatModel
 from aibo.server.dependencies import get_bouncer
 from aibo.server.events import EventHub
 
@@ -48,14 +51,38 @@ async def events(websocket: WebSocket) -> None:
 async def decide_approval(
     approval_id: str,
     body: ApprovalDecision,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
     bouncer: BouncerClient = Depends(get_bouncer),
 ) -> dict[str, str]:
+    # The bouncer may publish the removal before returning its HTTP response.
+    hub: EventHub = request.app.state.event_hub
+    chat_id = next(
+        (item.get("chat_id") for item in hub.approvals if item["id"] == approval_id),
+        None,
+    )
     try:
         await bouncer.decide_approval(approval_id, body.decision)
     except BouncerError as error:
         raise HTTPException(
             status_code=409 if error.status_code == 409 else 502, detail=str(error)
         ) from error
+    if chat_id:
+        message = await db.scalar(
+            sa.select(ChatMessageModel).where(
+                ChatMessageModel.chat_id == UUID(chat_id),
+                ChatMessageModel.external_id == "approval:" + approval_id,
+            )
+        )
+        if message:
+            message.data = {**message.data, "decision": body.decision}
+            await db.execute(
+                sa.update(ChatModel)
+                .where(ChatModel.id == message.chat_id)
+                .values(updated_at=now_utc())
+            )
+            await db.commit()
+            hub.publish({"kind": "workspace_changed"})
     return {"status": "ok"}
 
 

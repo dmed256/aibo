@@ -1,7 +1,10 @@
 from collections.abc import AsyncIterator
+from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
+import sqlalchemy as sa
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,7 +13,72 @@ from aibo.core import workspace
 from aibo.db.client import get_db
 from aibo.db.models import ChatMessageModel
 from aibo.server import history
+from aibo.server.dependencies import get_bouncer
+from aibo.server.events import EventHub, sync_approvals
 from aibo.server.routes.workspace_routes import router
+
+
+async def test_approval_replay(db: AsyncSession) -> None:
+    app = FastAPI()
+    app.include_router(router)
+    hub = app.state.event_hub = EventHub()
+    app.dependency_overrides[get_db] = lambda: db
+    bouncer = AsyncMock()
+    app.dependency_overrides[get_bouncer] = lambda: bouncer
+
+    first = await workspace.create_chat(db, kind=workspace.ChatKind.MANAGER)
+    second = await workspace.create_chat(db, kind=workspace.ChatKind.BOT)
+    first.codex_thread_id = "one"
+    second.codex_thread_id = "two"
+    first.active_turn_id = "active"
+    await workspace.set_status(db, first, workspace.ChatStatus.RUNNING)
+    await db.commit()
+    requests = [
+        {
+            "id": key,
+            "thread_id": thread,
+            "title": "Command",
+            "details": "pwd",
+            "choices": {"decline": "Deny"},
+        }
+        for key, thread in [("a", "one"), ("b", "two")]
+    ]
+
+    async def snapshot(items: list[dict[str, Any]]) -> None:
+        await sync_approvals(db, items)
+        hub.publish({"kind": "approvals", "approvals": items})
+
+    await snapshot(requests)
+    await snapshot(requests)
+    db.expunge_all()
+    page = await history.history(db, first.id)
+    assert page.pending_approval_ids == ["a"]
+    assert [m.content for m in page.messages if m.data.get("event") == "approval"] == [
+        "Command\npwd"
+    ]
+
+    async def decide(key: str, choice: str) -> None:
+        assert (key, choice) == ("a", "decline")
+        # Removal can arrive before the HTTP response.
+        await snapshot(requests[1:])
+
+    bouncer.decide_approval.side_effect = decide
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        result = await client.post("/api/approvals/a", json={"decision": "decline"})
+        assert result.status_code == 200
+    db.expunge_all()
+    page = await history.history(db, first.id)
+    assert page.messages[-1].data["decision"] == "decline"
+    assert not page.pending_approval_ids
+    assert page.active_turn_id == "active" and page.status == "running"
+    assert (await history.history(db, second.id)).pending_approval_ids == ["b"]
+    await snapshot([])
+    db.expunge_all()
+    closed = await history.history(db, second.id)
+    assert not closed.pending_approval_ids
+    assert "decision" not in closed.messages[-1].data
 
 
 async def test_compact_pages(db: AsyncSession) -> None:
@@ -64,7 +132,7 @@ async def test_compact_pages(db: AsyncSession) -> None:
     )
     assert [m.kind for m in detail.messages] == ["tool"]
     assert len(detail.messages[0].content) == 70000
-    assert detail.next_after is None
+    assert detail.next_before is None
 
 
 async def test_notice_and_visibility(db: AsyncSession) -> None:
@@ -126,14 +194,17 @@ async def test_detail_bounds(db: AsyncSession) -> None:
     shadow = await workspace.create_chat(db, kind=workspace.ChatKind.SHADOW)
     await db.commit()
     first = await history.details(db, chat.id, items[0].id, items[-1].id)
-    assert len(first.messages) == 30 and first.next_after == items[29].id
+    assert [m.content for m in first.messages] == [str(i) for i in range(34, 4, -1)]
+    assert first.next_before == items[5].id
     last = await history.details(
-        db, chat.id, items[0].id, items[-1].id, first.next_after
+        db, chat.id, items[0].id, items[-1].id, first.next_before
     )
-    assert [m.content for m in last.messages] == [str(i) for i in range(30, 35)]
-    assert not last.next_after
+    assert [m.content for m in last.messages] == [str(i) for i in range(4, -1, -1)]
+    assert not last.next_before
     with pytest.raises(HTTPException):
         await history.details(db, chat.id, foreign.id, items[-1].id)
+    with pytest.raises(HTTPException):
+        await history.details(db, chat.id, items[0].id, items[-1].id, foreign.id)
     with pytest.raises(HTTPException):
         await history.history(db, shadow.id)
     with pytest.raises(HTTPException):
@@ -168,14 +239,31 @@ async def test_compact_send(db: AsyncSession) -> None:
 
     app.dependency_overrides[get_db] = test_db
     app.dependency_overrides[get_bouncer] = lambda: FakeBouncer()
-    async with app.state.event_hub.subscribe() as queue:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://test"
-        ) as client:
-            response = await client.post(
-                f"/api/chats/{chat.id}/submit?compact=true",
-                json={"text": "new request"},
-            )
+    db.expunge_all()
+
+    def no_eager_history(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _params: Any,
+        _context: Any,
+        _many: bool,
+    ) -> None:
+        assert "where chat_messages.chat_id in" not in statement.lower()
+
+    engine = db.get_bind()
+    sa.event.listen(engine, "before_cursor_execute", no_eager_history)
+    try:
+        async with app.state.event_hub.subscribe() as queue:
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                response = await client.post(
+                    f"/api/chats/{chat.id}/submit?compact=true",
+                    json={"text": "new request"},
+                )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", no_eager_history)
     assert response.status_code == 200
     payload = response.json()
     assert payload["chat"]["history_version"]
@@ -247,14 +335,13 @@ async def test_turn_bookkeeping(db: AsyncSession) -> None:
     group = next(m for m in page.messages if m.id == items[0].id)
     assert group.data["hidden_count"] == 34  # tools plus actionable outcomes
     first = await history.details(db, chat.id, items[0].id, end.id)
-    assert [m.id for m in first.messages] == [m.id for m in items[:30]]
-    second = await history.details(db, chat.id, items[0].id, end.id, first.next_after)
-    assert [m.id for m in second.messages] == [m.id for m in items[30:]] + [
-        failure.id,
-        interrupted.id,
-        answer.id,
-    ]
-    assert second.next_after is None
+    expected = list(
+        reversed([m.id for m in items] + [failure.id, interrupted.id, answer.id])
+    )
+    assert [m.id for m in first.messages] == expected[:30]
+    second = await history.details(db, chat.id, items[0].id, end.id, first.next_before)
+    assert [m.id for m in second.messages] == expected[30:]
+    assert second.next_before is None
     # Filtering is read-only: recovery still has its durable completion record.
     assert (await db.get(ChatMessageModel, end.id)).content == "Codex turn completed"
 

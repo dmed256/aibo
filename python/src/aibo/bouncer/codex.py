@@ -61,7 +61,7 @@ class CodexAppServer:
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self.approvals: dict[str, Approval] = {}
-        self._changes: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        self._changes: dict[tuple[str | None, str, str], list[dict[str, Any]]] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._write_lock = asyncio.Lock()
         self._reader_task: asyncio.Task[None] | None = None
