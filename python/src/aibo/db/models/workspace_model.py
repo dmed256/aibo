@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 import sqlalchemy as sa
 import sqlalchemy.orm as orm
 
+from aibo.common.text import visible_nuls
 from aibo.common.time import now_utc
 from aibo.db.models.base_db_model import BaseDBModel, TimestampMixin
 
@@ -136,6 +137,12 @@ class ChatMessageModel(BaseDBModel):
     created_at: orm.Mapped[dt.datetime] = orm.mapped_column(
         sa.DateTime(timezone=True), default=now_utc
     )
+
+    @orm.validates("content", "data")
+    def normalize_text(self, _key: str, value: Any) -> Any:
+        # JSON accepts NUL escapes at insertion, but PostgreSQL's JSON operators
+        # reject them later, even when extracting an unrelated field.
+        return visible_nuls(value)
 
     chat: orm.Mapped[ChatModel] = orm.relationship(back_populates="messages")
 

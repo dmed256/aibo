@@ -704,3 +704,75 @@ async def test_notification_sort(notification_engine: AsyncEngine, case: str) ->
             await test_notification_order(db)
         else:
             await test_notification_order_before_limit(db)
+
+
+async def test_nul_history(notification_engine: AsyncEngine) -> None:
+    import importlib
+    import json
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy.orm import Session
+
+    from aibo.db.models import ChatMessageModel
+    from aibo.server import history
+
+    factory = async_sessionmaker(notification_engine, expire_on_commit=False)
+    payload: dict[str, Any] = {
+        "item": {"output": ["before\x00after", r"literal\u0000"]}
+    }
+    expected = {"item": {"output": ["before␀after", r"literal\u0000"]}}
+    async with factory() as db:
+        chat = await workspace.create_chat(db, kind=workspace.ChatKind.MANAGER)
+        message = await workspace.append_message(
+            db,
+            chat,
+            kind=workspace.MessageKind.TOOL,
+            content="before\x00after",
+            data=payload,
+        )
+        message_id, chat_id = message.id, chat.id
+        await db.commit()
+        db.expunge_all()
+        stored = await db.get(ChatMessageModel, message_id)
+        assert stored is not None
+        assert stored.content == "before␀after"
+        assert stored.data == expected
+        assert payload["item"]["output"][0] == "before\x00after"
+        await history.history(db, chat_id)
+
+        # Reproduce a legacy row, bypassing the new write normalization.
+        await db.execute(
+            sa.text(
+                "UPDATE chat_messages SET data = CAST(:data AS json) WHERE id = :id"
+            ),
+            {"id": message_id, "data": json.dumps(payload)},
+        )
+        await db.commit()
+        with pytest.raises(sa.exc.DBAPIError, match="unsupported Unicode escape"):
+            await history.history(db, chat_id)
+        await db.rollback()
+
+        def repair(session: Session) -> None:
+            migration = importlib.import_module(
+                "aibo.__db_migrations.versions.0010_message_nuls"
+            )
+            with Operations.context(MigrationContext.configure(session.connection())):
+                migration.upgrade()
+                migration.upgrade()  # Safe to retry; literal escapes stay unchanged.
+
+        await db.run_sync(repair)
+        await db.commit()
+        db.expunge_all()
+        await history.history(db, chat_id)
+        stored = await db.get(ChatMessageModel, message_id)
+        assert stored is not None
+        assert stored.data == expected
+        stored.content = "updated\x00text"
+        stored.data = {"output": "new\x00output"}
+        await db.commit()
+        db.expunge_all()
+        stored = await db.get(ChatMessageModel, message_id)
+        assert stored is not None
+        assert stored.content == "updated␀text"
+        assert stored.data == {"output": "new␀output"}
